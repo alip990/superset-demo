@@ -26,7 +26,8 @@ PY
 
 FROM apache/superset:6.1.0
 USER root
-RUN uv pip install --python /app/.venv/bin/python --no-cache psycopg2-binary==2.9.13
+# Authlib is Flask-AppBuilder's OAuth client, used for the optional Keycloak login.
+RUN uv pip install --python /app/.venv/bin/python --no-cache psycopg2-binary==2.9.13 Authlib==1.9.11
 COPY --from=jalali-wheel /wheels /tmp/wheels
 RUN uv pip install --python /app/.venv/bin/python --no-cache /tmp/wheels/superset_jalali-*.whl && rm -rf /tmp/wheels
 USER superset

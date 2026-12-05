@@ -12,3 +12,4 @@ tiles/*.pbf
 tiles/sources/
 tiles/tmp/
 tiles/*.gz
+.pytest_cache/

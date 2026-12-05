@@ -9,4 +9,7 @@ jobs:
         with:
           python-version: '3.11'
       - run: docker compose config --quiet
+      - run: docker compose --profile keycloak config --quiet
       - run: python -m py_compile superset/*.py embed-app/*.py
+      - run: pip install pytest 'pyjwt[crypto]' flask flask-wtf
+      - run: pytest tests -q

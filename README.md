@@ -84,6 +84,14 @@ rows for this historical backup. To restore the stock dashboard picker, add
 `"datefilter_enabled": False` to `JALALI`, restart Superset, and fully reload.
 The macros and saved ranges still work.
 
+## Keycloak login and admin API key
+
+Optional, off by default. `docker compose --profile keycloak up -d` adds Keycloak 26 with a
+`superset-demo` realm; Superset then offers **Sign in with Keycloak**, maps Keycloak roles to
+Superset roles, and accepts Keycloak access tokens on the API. `SUPERSET_ADMIN_API_KEY` lets
+scripts, bootstrap and the host app call the API as an admin without a password. Setup,
+roles, curl examples and security notes are in [keycloak/README.md](keycloak/README.md).
+
 ## Start
 
 `backups/1may-backup.sql` must sit next to `backups/02-bi.sql`. It is not in git.
@@ -100,6 +108,9 @@ Wait for `TRAFFIC_BOOTSTRAP_DONE`.
 ```text
 superset/Dockerfile           Superset 6.1 plus the Jalali package
 superset/superset_config.py   Persian UI and the Jalali macros
+superset/keycloak_auth.py     Keycloak login, Keycloak API tokens, admin API key
+keycloak/                     realm file and setup notes
+tests/                        unit tests for keycloak_auth.py
 superset/bootstrap_traffic.py vehicle dashboard
 db/01-init.sql                Superset metadata database
 backups/restore.sh            loads 1may-backup.sql

@@ -49,5 +49,10 @@ def get_guest_user_attribute(attribute_name, default=None, **kwargs):
 JINJA_CONTEXT_ADDONS = {"get_guest_user_attribute": get_guest_user_attribute}
 JALALI = {"sql_min_year": 1400, "sql_max_year": 1410}
 
+# Keycloak login and API tokens. Nothing changes unless KEYCLOAK_URL or
+# SUPERSET_ADMIN_API_KEY is set (see keycloak/README.md).
+from keycloak_auth import configure as configure_keycloak
+configure_keycloak(globals())
+
 from superset_jalali import init_jalali
 init_jalali(globals())

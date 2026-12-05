@@ -1,0 +1,134 @@
+{
+  "realm": "superset-demo",
+  "enabled": true,
+  "displayName": "Superset demo",
+  "sslRequired": "none",
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": true,
+  "accessTokenLifespan": 300,
+  "ssoSessionIdleTimeout": 1800,
+  "roles": {
+    "realm": [
+      {
+        "name": "superset-admin",
+        "description": "Superset: superset-admin"
+      },
+      {
+        "name": "superset-alpha",
+        "description": "Superset: superset-alpha"
+      },
+      {
+        "name": "superset-gamma",
+        "description": "Superset: superset-gamma"
+      },
+      {
+        "name": "superset-sql-lab",
+        "description": "Superset: superset-sql-lab"
+      },
+      {
+        "name": "superset-traffic",
+        "description": "Superset: superset-traffic"
+      }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "superset",
+      "name": "Superset",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "secret": "${KEYCLOAK_CLIENT_SECRET}",
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "serviceAccountsEnabled": true,
+      "redirectUris": [
+        "${SUPERSET_PUBLIC_URL}/*"
+      ],
+      "webOrigins": [
+        "${SUPERSET_PUBLIC_URL}"
+      ],
+      "attributes": {
+        "post.logout.redirect.uris": "${SUPERSET_PUBLIC_URL}/*"
+      },
+      "protocolMappers": [
+        {
+          "name": "superset-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.client.audience": "superset",
+            "id.token.claim": "false",
+            "access.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "kc-admin",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Keycloak",
+      "lastName": "Admin",
+      "email": "kc-admin@example.com",
+      "realmRoles": [
+        "superset-admin"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "kc-admin",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "kc-viewer",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Keycloak",
+      "lastName": "Viewer",
+      "email": "kc-viewer@example.com",
+      "realmRoles": [
+        "superset-gamma"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "kc-viewer",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "navidahmadian",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Navid",
+      "lastName": "Ahmadian",
+      "email": "navidahmadian@example.com",
+      "realmRoles": [
+        "superset-traffic"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "navidahmadian",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "service-account-superset",
+      "enabled": true,
+      "serviceAccountClientId": "superset",
+      "realmRoles": [
+        "superset-admin"
+      ]
+    }
+  ]
+}

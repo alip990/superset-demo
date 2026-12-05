@@ -1,0 +1,396 @@
+"""Keycloak login and API tokens for Superset 6.1.0.
+
+Everything is switched on by environment variables, so the demo behaves exactly as
+before when none of them are set:
+
+  KEYCLOAK_URL              browser-facing base URL, e.g. http://localhost:8180
+  KEYCLOAK_INTERNAL_URL     base URL Superset itself uses to reach Keycloak (default: KEYCLOAK_URL)
+  KEYCLOAK_REALM            default "superset-demo"
+  KEYCLOAK_CLIENT_ID        default "superset"
+  KEYCLOAK_CLIENT_SECRET    required with KEYCLOAK_URL
+  KEYCLOAK_ADMIN_ROLE ...   see ROLE_MAPPING below
+  SUPERSET_ADMIN_API_KEY    long random secret (32+ characters); lets scripts call the API as an admin
+
+Three things happen in `configure()`:
+
+1. Web login goes through Keycloak (OpenID Connect, authorization code flow). The
+   user's Keycloak realm roles and groups are mapped to Superset roles on every login.
+2. The REST API accepts `Authorization: Bearer <Keycloak access token>`. The token is
+   verified against the realm's public keys (signature, issuer, audience, expiry).
+   The Keycloak user is created in Superset on first use and gets the mapped roles.
+   Service accounts (client_credentials grant) work the same way.
+3. The REST API accepts `Authorization: Bearer <SUPERSET_ADMIN_API_KEY>` and acts as
+   the Superset user named by SUPERSET_ADMIN_API_KEY_USER (default "admin").
+
+Superset's own tokens from /api/v1/security/login still work: they are signed with
+HS256, so neither of the checks above touches them.
+"""
+from __future__ import annotations
+
+import hmac
+import logging
+import os
+from dataclasses import dataclass, field
+from typing import Any, Mapping
+
+log = logging.getLogger("keycloak_auth")
+
+MIN_API_KEY_LENGTH = 32
+ID_TOKEN_SESSION_KEY = "keycloak_id_token"
+# Asymmetric algorithms only. A token that claims HS256 or "none" is never a Keycloak token.
+KEYCLOAK_ALGORITHMS = ["RS256", "RS384", "RS512", "PS256", "ES256"]
+
+# Keycloak role (or group) -> Superset roles. Override with KEYCLOAK_ROLE_MAPPING="a=Admin,b=Alpha|Gamma".
+DEFAULT_ROLE_MAPPING = {
+    "superset-admin": ["Admin"],
+    "superset-alpha": ["Alpha"],
+    "superset-gamma": ["Gamma"],
+    "superset-sql-lab": ["sql_lab"],
+    "superset-traffic": ["TrafficCompanyUser"],
+}
+
+
+@dataclass(frozen=True)
+class Settings:
+    keycloak_url: str = ""
+    keycloak_internal_url: str = ""
+    realm: str = "superset-demo"
+    client_id: str = "superset"
+    client_secret: str = ""
+    admin_api_key: str = ""
+    admin_api_key_user: str = "admin"
+    registration_role: str = "Public"
+    role_mapping: Mapping[str, list[str]] = field(default_factory=lambda: dict(DEFAULT_ROLE_MAPPING))
+
+    @property
+    def keycloak_enabled(self) -> bool:
+        return bool(self.keycloak_url)
+
+    @property
+    def issuer(self) -> str:
+        return f"{self.keycloak_url}/realms/{self.realm}"
+
+    @property
+    def internal_realm_url(self) -> str:
+        return f"{self.keycloak_internal_url or self.keycloak_url}/realms/{self.realm}"
+
+    @property
+    def jwks_url(self) -> str:
+        return f"{self.internal_realm_url}/protocol/openid-connect/certs"
+
+    @property
+    def metadata_url(self) -> str:
+        return f"{self.internal_realm_url}/.well-known/openid-configuration"
+
+
+def parse_role_mapping(text: str) -> dict[str, list[str]]:
+    """'superset-admin=Admin,reports=Alpha|sql_lab' -> {'superset-admin': ['Admin'], ...}."""
+    mapping: dict[str, list[str]] = {}
+    for item in filter(None, (part.strip() for part in text.split(","))):
+        key, sep, roles = item.partition("=")
+        names = [name.strip() for name in roles.split("|") if name.strip()]
+        if not sep or not key.strip() or not names:
+            raise ValueError(f"KEYCLOAK_ROLE_MAPPING: cannot read {item!r}, expected key=Role[|Role]")
+        mapping[key.strip()] = names
+    return mapping
+
+
+def settings_from_env(env: Mapping[str, str] | None = None) -> Settings:
+    env = os.environ if env is None else env
+    url = env.get("KEYCLOAK_URL", "").strip().rstrip("/")
+    internal = env.get("KEYCLOAK_INTERNAL_URL", "").strip().rstrip("/")
+    secret = env.get("KEYCLOAK_CLIENT_SECRET", "")
+    if url and not secret:
+        raise RuntimeError("KEYCLOAK_URL is set but KEYCLOAK_CLIENT_SECRET is empty")
+    key = env.get("SUPERSET_ADMIN_API_KEY", "").strip()
+    if key and len(key) < MIN_API_KEY_LENGTH:
+        raise RuntimeError(
+            f"SUPERSET_ADMIN_API_KEY must be at least {MIN_API_KEY_LENGTH} characters "
+            "(try: python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+        )
+    mapping = dict(DEFAULT_ROLE_MAPPING)
+    if env.get("KEYCLOAK_ROLE_MAPPING", "").strip():
+        mapping = parse_role_mapping(env["KEYCLOAK_ROLE_MAPPING"])
+    return Settings(
+        keycloak_url=url,
+        keycloak_internal_url=internal,
+        realm=env.get("KEYCLOAK_REALM", "superset-demo").strip() or "superset-demo",
+        client_id=env.get("KEYCLOAK_CLIENT_ID", "superset").strip() or "superset",
+        client_secret=secret,
+        admin_api_key=key,
+        admin_api_key_user=env.get("SUPERSET_ADMIN_API_KEY_USER", "admin").strip() or "admin",
+        registration_role=env.get("KEYCLOAK_DEFAULT_ROLE", "Public").strip() or "Public",
+        role_mapping=mapping,
+    )
+
+
+# --- claims -> Superset user ---------------------------------------------------------------
+
+def role_keys_from_claims(claims: Mapping[str, Any], client_id: str) -> list[str]:
+    """Realm roles, this client's roles and groups (without the leading slash), de-duplicated."""
+    keys: list[str] = []
+
+    def add(values: Any) -> None:
+        if isinstance(values, (list, tuple)):
+            for value in values:
+                if isinstance(value, str) and value not in keys:
+                    keys.append(value)
+
+    realm_access = claims.get("realm_access")
+    if isinstance(realm_access, Mapping):
+        add(realm_access.get("roles"))
+    resource_access = claims.get("resource_access")
+    if isinstance(resource_access, Mapping):
+        client = resource_access.get(client_id)
+        if isinstance(client, Mapping):
+            add(client.get("roles"))
+    groups = claims.get("groups")
+    if isinstance(groups, (list, tuple)):
+        add([g.lstrip("/") for g in groups if isinstance(g, str)])
+    return keys
+
+
+def userinfo_from_claims(claims: Mapping[str, Any], client_id: str) -> dict[str, Any]:
+    """The dict Flask-AppBuilder's auth_user_oauth() expects."""
+    username = claims.get("preferred_username") or claims.get("email") or ""
+    return {
+        "username": username,
+        "first_name": claims.get("given_name", "") or "",
+        "last_name": claims.get("family_name", "") or "",
+        "email": claims.get("email", "") or "",
+        "role_keys": role_keys_from_claims(claims, client_id),
+    }
+
+
+class TokenError(Exception):
+    """The bearer token is not an acceptable Keycloak access token."""
+
+
+class KeycloakTokenVerifier:
+    """Checks a Keycloak access token: signature (JWKS), issuer, audience, expiry and type."""
+
+    def __init__(self, settings: Settings, jwks_client: Any = None):
+        self.settings = settings
+        if jwks_client is None:
+            import jwt
+
+            jwks_client = jwt.PyJWKClient(settings.jwks_url, cache_keys=True, lifespan=300, timeout=5)
+        self._jwks = jwks_client
+
+    def verify(self, token: str) -> dict[str, Any]:
+        import jwt
+
+        try:
+            key = self._jwks.get_signing_key_from_jwt(token).key
+            claims = jwt.decode(
+                token,
+                key,
+                algorithms=KEYCLOAK_ALGORITHMS,
+                issuer=self.settings.issuer,
+                audience=self.settings.client_id,
+                options={"require": ["exp", "iss", "aud"]},
+                leeway=10,
+            )
+        except jwt.PyJWTError as exc:
+            raise TokenError(str(exc)) from exc
+        except Exception as exc:  # JWKS endpoint unreachable and similar
+            raise TokenError(f"cannot check the token: {exc}") from exc
+        if claims.get("typ", "Bearer") != "Bearer":
+            raise TokenError(f"token type {claims.get('typ')!r} is not an access token")
+        if not (claims.get("preferred_username") or claims.get("email")):
+            raise TokenError("token has no preferred_username or email")
+        return claims
+
+
+def logout_url(settings: Settings, return_to: str, id_token: str | None = None) -> str:
+    """Keycloak's end-session URL. The ID token hint lets it log out without asking again."""
+    from urllib.parse import urlencode
+
+    params = {"client_id": settings.client_id, "post_logout_redirect_uri": return_to}
+    if id_token:
+        params["id_token_hint"] = id_token
+    query = urlencode(params)
+    return f"{settings.issuer}/protocol/openid-connect/logout?{query}"
+
+
+def looks_like_keycloak_jwt(token: str) -> bool:
+    """True for a three-part JWT whose header names an asymmetric algorithm."""
+    if token.count(".") != 2:
+        return False
+    try:
+        import jwt
+
+        return jwt.get_unverified_header(token).get("alg") in KEYCLOAK_ALGORITHMS
+    except Exception:
+        return False
+
+
+def admin_key_matches(token: str, key: str) -> bool:
+    if not key or not token:
+        return False
+    return hmac.compare_digest(token.encode(), key.encode())
+
+
+# --- Flask wiring --------------------------------------------------------------------------
+
+def bearer_token(header: str) -> str:
+    scheme, _, value = (header or "").partition(" ")
+    return value.strip() if scheme.lower() == "bearer" else ""
+
+
+def install_bearer_auth(app: Any, settings: Settings, verifier: KeycloakTokenVerifier | None = None) -> None:
+    """Accept the admin API key and Keycloak access tokens on any request."""
+    from flask import g, request
+
+    if settings.keycloak_enabled and verifier is None:
+        verifier = KeycloakTokenVerifier(settings)
+
+    def sm():
+        from superset.extensions import appbuilder
+
+        return appbuilder.sm
+
+    def as_user(user: Any) -> None:
+        # Same pair of attributes Flask-Login and Flask-AppBuilder read; no session cookie is issued.
+        g._login_user = user
+        g.user = user
+        g.bearer_authenticated = True
+
+    def resolve_keycloak_user(claims: Mapping[str, Any]) -> Any:
+        info = userinfo_from_claims(claims, settings.client_id)
+        manager = sm()
+        user = manager.find_user(username=info["username"])
+        if user is None:
+            return manager.auth_user_oauth(info)  # registers the user with the mapped roles
+        if not user.is_active:
+            return None
+        if manager.auth_roles_sync_at_login:
+            wanted = set(manager._oauth_calculate_user_roles(info))
+            if wanted != set(user.roles):
+                user.roles = list(wanted)
+                manager.update_user(user)
+        return user
+
+    def authenticate_bearer():  # noqa: ANN202
+        token = bearer_token(request.headers.get("Authorization", ""))
+        if not token:
+            return None
+        if admin_key_matches(token, settings.admin_api_key):
+            user = sm().find_user(username=settings.admin_api_key_user)
+            if user is None or not user.is_active:
+                app.logger.error("admin API key used but user %r is missing or inactive", settings.admin_api_key_user)
+                return None
+            as_user(user)
+            app.logger.info("admin API key: %s %s as %s", request.method, request.path, user.username)
+            return None
+        if verifier is not None and looks_like_keycloak_jwt(token):
+            try:
+                claims = verifier.verify(token)
+            except TokenError as exc:
+                app.logger.warning("Keycloak token rejected for %s %s: %s", request.method, request.path, exc)
+                return None  # no user is set, so Superset answers 401
+            user = resolve_keycloak_user(claims)
+            if user is not None:
+                as_user(user)
+        return None
+
+    # First in line, so it runs before the CSRF check and before Flask-AppBuilder reads current_user.
+    app.before_request_funcs.setdefault(None, []).insert(0, authenticate_bearer)
+
+    # A request that proves who it is with an Authorization header cannot be forged by another
+    # website (browsers never add that header by themselves), so the CSRF token is not needed.
+    csrf = app.extensions.get("csrf")
+    if csrf is not None:
+        original_protect = csrf.protect
+
+        def protect(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+            if getattr(g, "bearer_authenticated", False):
+                g.csrf_valid = True
+                return None
+            return original_protect(*args, **kwargs)
+
+        csrf.protect = protect
+
+
+def build_security_manager():
+    """The Superset security manager that reads roles from Keycloak at login."""
+    from flask import redirect, request, session
+    from flask_appbuilder import expose
+    from flask_appbuilder.security.views import AuthOAuthView
+    from flask_login import logout_user
+    from superset.security import SupersetSecurityManager
+
+    class KeycloakAuthView(AuthOAuthView):
+        @expose("/logout/")
+        def logout(self):  # noqa: ANN201
+            # Ending only the Superset session would let the next "Sign in" log straight back in
+            # through the still-open Keycloak session, so end that one too.
+            id_token = session.pop(ID_TOKEN_SESSION_KEY, None)
+            logout_user()
+            settings = self.appbuilder.sm.keycloak_settings
+            return redirect(logout_url(settings, request.host_url + "login/", id_token))
+
+    class KeycloakSecurityManager(SupersetSecurityManager):
+        keycloak_settings: Settings = Settings()
+        authoauthview = KeycloakAuthView
+
+        def get_oauth_user_info(self, provider: str, resp: Mapping[str, Any]):  # noqa: ANN201
+            if provider != "keycloak":
+                return super().get_oauth_user_info(provider, resp)
+            settings = self.keycloak_settings
+            if resp.get("id_token"):
+                session[ID_TOKEN_SESSION_KEY] = resp["id_token"]
+            claims: dict[str, Any] = dict(resp.get("userinfo") or {})
+            access_token = resp.get("access_token")
+            if access_token:
+                try:
+                    claims.update(KeycloakTokenVerifier(settings).verify(access_token))
+                except TokenError as exc:
+                    log.warning("Keycloak access token not usable for roles, using the ID token only: %s", exc)
+            info = userinfo_from_claims(claims, settings.client_id)
+            log.info("Keycloak login: %s with role keys %s", info["username"], info["role_keys"])
+            return info
+
+    return KeycloakSecurityManager
+
+
+def configure(config: dict[str, Any], env: Mapping[str, str] | None = None) -> Settings:
+    """Apply to superset_config.py globals. Does nothing when no variable is set."""
+    settings = settings_from_env(env)
+    if not (settings.keycloak_enabled or settings.admin_api_key):
+        return settings
+
+    if settings.keycloak_enabled:
+        from flask_appbuilder.const import AUTH_OAUTH
+
+        security_manager = build_security_manager()
+        security_manager.keycloak_settings = settings
+        config["CUSTOM_SECURITY_MANAGER"] = security_manager
+        config["AUTH_TYPE"] = AUTH_OAUTH
+        config["AUTH_USER_REGISTRATION"] = True
+        config["AUTH_USER_REGISTRATION_ROLE"] = settings.registration_role
+        config["AUTH_ROLES_SYNC_AT_LOGIN"] = True
+        config["AUTH_ROLES_MAPPING"] = dict(settings.role_mapping)
+        config["OAUTH_PROVIDERS"] = [
+            {
+                "name": "keycloak",
+                "icon": "fa-key",
+                "token_key": "access_token",
+                "remote_app": {
+                    "client_id": settings.client_id,
+                    "client_secret": settings.client_secret,
+                    "server_metadata_url": settings.metadata_url,
+                    "client_kwargs": {"scope": "openid email profile"},
+                },
+            }
+        ]
+
+    previous = config.get("FLASK_APP_MUTATOR")
+
+    def mutator(app):  # noqa: ANN001, ANN202
+        if previous is not None:
+            previous(app)
+        install_bearer_auth(app, settings)
+
+    config["FLASK_APP_MUTATOR"] = mutator
+    return settings

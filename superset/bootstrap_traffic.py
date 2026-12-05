@@ -16,6 +16,11 @@ s = requests.Session()
 
 
 def login():
+    if os.environ.get("SUPERSET_ADMIN_API_KEY"):  # no password login: the key acts as the admin user
+        s.headers["Authorization"] = f"Bearer {os.environ['SUPERSET_ADMIN_API_KEY']}"
+        s.headers["X-CSRFToken"] = s.get(f"{URL}/api/v1/security/csrf_token/").json()["result"]
+        s.headers["Referer"] = URL
+        return
     tok = s.post(f"{URL}/api/v1/security/login", json={"username": "admin", "password": "admin",
                                                         "provider": "db", "refresh": True}).json()["access_token"]
     s.headers["Authorization"] = f"Bearer {tok}"

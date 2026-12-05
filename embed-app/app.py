@@ -98,6 +98,10 @@ def current_selection():
 
 def superset_session():
     s = requests.Session()
+    if os.environ.get("SUPERSET_ADMIN_API_KEY"):  # the key acts as the Superset admin; no password needed
+        s.headers["Authorization"] = f"Bearer {os.environ['SUPERSET_ADMIN_API_KEY']}"
+        s.headers["Referer"] = SUPERSET
+        return s
     tok = s.post(f"{SUPERSET}/api/v1/security/login",
                  json={"username": "admin", "password": "admin", "provider": "db"}, timeout=30).json()["access_token"]
     s.headers["Authorization"] = f"Bearer {tok}"
