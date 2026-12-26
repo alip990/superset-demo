@@ -16,7 +16,8 @@ The Jalali plugin is not involved: its pages and the `superset jalali` CLI work 
 
 ```bash
 cp .env.example .env
-# fill in KEYCLOAK_CLIENT_SECRET, KEYCLOAK_ADMIN_PASSWORD and SUPERSET_ADMIN_API_KEY
+# uncomment the Keycloak block and SUPERSET_ADMIN_API_KEY, then fill in
+# KEYCLOAK_CLIENT_SECRET, KEYCLOAK_ADMIN_PASSWORD and SUPERSET_ADMIN_API_KEY
 # (python3 -c 'import secrets; print(secrets.token_urlsafe(48))' makes a good one)
 docker compose --profile keycloak up --build -d
 ```

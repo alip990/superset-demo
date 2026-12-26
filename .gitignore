@@ -1,15 +1,14 @@
-# Large generated map tiles (build locally, see README)
-tiles/*.mbtiles
-# Database backups (large, contain real data and credential hashes)
+# Local settings and secrets
+.env
+
+# Database dumps are large and hold real data and credential hashes.
+# Only the SQL that builds the BI layer is tracked.
 backups/*.sql
 !backups/02-bi.sql
-tiles/data/
-*.log
-.env
+
+# Python and tooling leftovers
 __pycache__/
-.venv/
-tiles/*.pbf
-tiles/sources/
-tiles/tmp/
-tiles/*.gz
 .pytest_cache/
+.ruff_cache/
+.venv/
+*.log

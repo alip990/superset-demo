@@ -1,4 +1,3 @@
-tiles/
-.git
-.venv
-**/__pycache__
+# The image is built from superset/Dockerfile and copies nothing from this folder,
+# so send nothing: without this, every build uploads backups/ (the multi-GB dump).
+*

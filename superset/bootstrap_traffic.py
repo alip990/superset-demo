@@ -4,7 +4,10 @@ Company and user rows stay in UserManagementDb (um."Company", um."User").
 The embedded copy filters with get_guest_user_attribute('allowed_companies').
 A direct login whose username matches um."User" sees that company and every company below it.
 """
-import json, os, subprocess
+import json
+import os
+import subprocess
+
 import psycopg2
 import requests
 
@@ -16,14 +19,12 @@ s = requests.Session()
 
 
 def login():
-    if os.environ.get("SUPERSET_ADMIN_API_KEY"):  # no password login: the key acts as the admin user
-        s.headers["Authorization"] = f"Bearer {os.environ['SUPERSET_ADMIN_API_KEY']}"
-        s.headers["X-CSRFToken"] = s.get(f"{URL}/api/v1/security/csrf_token/").json()["result"]
-        s.headers["Referer"] = URL
-        return
-    tok = s.post(f"{URL}/api/v1/security/login", json={"username": "admin", "password": "admin",
-                                                        "provider": "db", "refresh": True}).json()["access_token"]
-    s.headers["Authorization"] = f"Bearer {tok}"
+    # SUPERSET_ADMIN_API_KEY acts as the admin user; without it, use the demo's admin / admin login.
+    token = os.environ.get("SUPERSET_ADMIN_API_KEY") or s.post(
+        f"{URL}/api/v1/security/login",
+        json={"username": "admin", "password": "admin", "provider": "db", "refresh": True},
+    ).json()["access_token"]
+    s.headers["Authorization"] = f"Bearer {token}"
     s.headers["X-CSRFToken"] = s.get(f"{URL}/api/v1/security/csrf_token/").json()["result"]
     s.headers["Referer"] = URL
 
@@ -48,7 +49,6 @@ db_id = find("database", "database_name", DB_NAME) or api("POST", "database/", j
     "sqlalchemy_uri": "postgresql+psycopg2://bi_reader:bi_reader@backup-db:5432/CrimeManagementDb",
     "expose_in_sqllab": True,
 })["id"]
-
 
 
 def dataset(name, sql=None, schema="bi"):
@@ -286,7 +286,6 @@ def build_dashboard(ds, slug, title, suffix="", extra_fleet_row=None):
                 if key in names:  # show the chart title without the uniqueness suffix
                     meta["sliceNameOverride"] = names[key]
                 add({"type": "CHART", "id": f"CHART-{key}", "children": [], "meta": meta}, parents + [rid])
-
 
 
     G = ["ROOT_ID", "GRID_ID"]

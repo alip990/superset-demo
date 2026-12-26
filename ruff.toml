@@ -1,0 +1,6 @@
+# Catches real mistakes (syntax errors, undefined names, unused imports) without style noise.
+target-version = "py311"
+line-length = 120
+
+[lint]
+select = ["E9", "F"]
