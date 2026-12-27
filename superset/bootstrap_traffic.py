@@ -5,31 +5,50 @@ The embedded copy filters with get_guest_user_attribute('allowed_companies').
 A direct login whose username matches um."User" sees that company and every company below it.
 """
 import json
-import os
 import subprocess
 
 import psycopg2
 import requests
 
-URL = os.environ.get("SUPERSET_URL", "http://superset:8088")
-MAP_TILE_URL = os.environ.get("MAP_TILE_URL", "https://tile.openstreetmap.org/{z}/{x}/{y}.png")
+from deploy_settings import Env, SettingsError
+
+env = Env()
+URL = env.text("SUPERSET_URL", "http://superset:8088")
+MAP_TILE_URL = env.text("MAP_TILE_URL", "https://tile.openstreetmap.org/{z}/{x}/{y}.png")
 BASEMAP = f"tile://{MAP_TILE_URL}"
 DB_NAME = "Traffic BI (backup)"
+# The read-only connection the charts query through. Only the demo has a default: its own backup-db.
+DEMO_BI_URI = "postgresql+psycopg2://bi_reader:bi_reader@backup-db:5432/CrimeManagementDb"
+BI_DATABASE_URI = env.secret("BI_DATABASE_URI", DEMO_BI_URI, min_length=1)
+# Sites allowed to embed the dashboard. Empty means any, which only the demo should use.
+EMBED_ORIGINS = env.origins("SUPERSET_EMBED_ORIGINS")
+API_KEY = env.text("SUPERSET_ADMIN_API_KEY")
+if not env.demo:
+    if not API_KEY:
+        env.problems.append("SUPERSET_ADMIN_API_KEY is not set (this job signs in with it)")
+    if "bi_reader:bi_reader@" in BI_DATABASE_URI:
+        env.problems.append("BI_DATABASE_URI uses the demo password of bi_reader")
+try:
+    env.check("The traffic bootstrap cannot run with these settings")
+except SettingsError as exc:
+    raise SystemExit(f"\n{exc}\n") from None
 s = requests.Session()
 
 
 def login():
     # SUPERSET_ADMIN_API_KEY acts as the admin user; without it, use the demo's admin / admin login.
-    token = os.environ.get("SUPERSET_ADMIN_API_KEY") or s.post(
+    token = API_KEY or s.post(
         f"{URL}/api/v1/security/login",
         json={"username": "admin", "password": "admin", "provider": "db", "refresh": True},
+        timeout=60,
     ).json()["access_token"]
     s.headers["Authorization"] = f"Bearer {token}"
-    s.headers["X-CSRFToken"] = s.get(f"{URL}/api/v1/security/csrf_token/").json()["result"]
+    s.headers["X-CSRFToken"] = s.get(f"{URL}/api/v1/security/csrf_token/", timeout=60).json()["result"]
     s.headers["Referer"] = URL
 
 
 def api(method, path, **kw):
+    kw.setdefault("timeout", 300)
     r = s.request(method, f"{URL}/api/v1/{path}", **kw)
     if r.status_code >= 400:
         raise RuntimeError(f"{method} {path} -> {r.status_code}: {r.text[:800]}")
@@ -46,7 +65,7 @@ login()
 
 db_id = find("database", "database_name", DB_NAME) or api("POST", "database/", json={
     "database_name": DB_NAME,
-    "sqlalchemy_uri": "postgresql+psycopg2://bi_reader:bi_reader@backup-db:5432/CrimeManagementDb",
+    "sqlalchemy_uri": BI_DATABASE_URI,
     "expose_in_sqllab": True,
 })["id"]
 
@@ -341,8 +360,11 @@ def build_dashboard(ds, slug, title, suffix="", extra_fleet_row=None):
                          "راهنمایی و رانندگی کل کشور": "#454E7C"},
         "cross_filters_enabled": True,
     }
+    # The font comes from the Superset image itself (see superset/Dockerfile), not from a font CDN:
+    # it works on a closed network and under the Content-Security-Policy.
     CSS = """
-    @import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;600;800&display=swap');
+    @font-face { font-family: 'Vazirmatn'; font-weight: 100 900; font-display: swap;
+      src: url('/static/assets/vazirmatn/Vazirmatn-Variable.woff2') format('woff2'); }
     .dashboard, .dashboard-content, .header-title, .chart-header, .dashboard-markdown { font-family: 'Vazirmatn', sans-serif !important; }
     .dashboard-markdown .traffic-intro { direction: rtl; padding: 12px 20px; border-radius: 12px;
       background: linear-gradient(135deg, #0d3b66 0%, #1fa8c9 100%); color: #fff; }
@@ -369,7 +391,8 @@ vehicle_chart = chart("ناوگان ثبت‌شده", "table", {
 }, vehicle_ds)
 dash_id, _ = build_dashboard(violation_ds, "traffic-fa", TITLE, extra_fleet_row={"fleet": vehicle_chart})
 embed_dash_id, _ = build_dashboard(violation_scoped_ds, "traffic-fa-embedded", TITLE + " (تعبیه‌شده)", suffix=" - تعبیه")
-embedded = api("POST", f"dashboard/{embed_dash_id}/embedded", json={"allowed_domains": []})["result"]["uuid"]
+embedded = api("POST", f"dashboard/{embed_dash_id}/embedded",
+               json={"allowed_domains": EMBED_ORIGINS})["result"]["uuid"]
 print("TRAFFIC_EMBEDDED_DASHBOARD_UUID", embedded)
 
 # ---------- company tree from the backup's own user and company tables ----------
@@ -394,13 +417,16 @@ with app.app_context():
     if pv:
         sm.add_permission_role(role, pv)
 
-    # Demo logins match real backup usernames so the company-tree RLS can resolve them.
-    with psycopg2.connect("postgresql://bi_reader:bi_reader@backup-db:5432/CrimeManagementDb") as conn, conn.cursor() as cur:
-        cur.execute('SELECT "UserName" FROM um_src."User" WHERE NOT "Deleted" AND "Activated"')
-        usernames = [row[0] for row in cur.fetchall()]
-    for username in usernames:
-        if not sm.find_user(username=username):
-            sm.add_user(username, "Traffic", username, f"{username}@example.com", role, password=username)
+    # Demo only: logins that match the backup's usernames (password = username), so the
+    # company-tree RLS can be tried without Keycloak. Production users come from Keycloak
+    # (role superset-traffic) or are created by an admin.
+    if env.demo:
+        with psycopg2.connect(BI_DATABASE_URI.replace("+psycopg2", "", 1)) as conn, conn.cursor() as cur:
+            cur.execute('SELECT "UserName" FROM um_src."User" WHERE NOT "Deleted" AND "Activated"')
+            usernames = [row[0] for row in cur.fetchall()]
+        for username in usernames:
+            if not sm.find_user(username=username):
+                sm.add_user(username, "Traffic", username, f"{username}@example.com", role, password=username)
 
     guest = sm.find_role("EmbedGuest") or sm.add_role("EmbedGuest")
     for pv in sm.find_role("Gamma").permissions:

@@ -26,8 +26,22 @@ PY
 
 FROM apache/superset:6.1.0
 USER root
-# Authlib is Flask-AppBuilder's OAuth client, used for the optional Keycloak login.
+# psycopg2 is the PostgreSQL driver. Authlib is Flask-AppBuilder's OAuth client, used for the
+# optional Keycloak login.
 RUN uv pip install --python /app/.venv/bin/python --no-cache psycopg2-binary==2.9.13 Authlib==1.9.11
-COPY --from=jalali-wheel /wheels /tmp/wheels
-RUN uv pip install --python /app/.venv/bin/python --no-cache /tmp/wheels/superset_jalali-*.whl && rm -rf /tmp/wheels
+RUN --mount=type=bind,from=jalali-wheel,source=/wheels,target=/tmp/wheels \
+    uv pip install --python /app/.venv/bin/python --no-cache /tmp/wheels/superset_jalali-*.whl
+
+# Settings, the init job and the traffic bootstrap are part of the image, so what runs is what
+# was built and tested. They stay owned by root: the running user cannot change them.
+COPY superset/*.py /app/pythonpath/
+ENV SUPERSET_CONFIG_PATH=/app/pythonpath/superset_config.py
+
+# The dashboards' Persian font, served by Superset itself at /static/assets/vazirmatn/
+# (no font CDN: it works on a closed network and under the Content-Security-Policy).
+COPY embed-app/static/Vazirmatn-Variable.woff2 embed-app/static/LICENSE-font.txt /app/superset/static/assets/vazirmatn/
+
 USER superset
+# gunicorn itself, not the base image's shell script: it then receives SIGTERM and finishes
+# the requests in flight before the container stops (see superset/gunicorn_conf.py).
+CMD ["gunicorn", "-c", "/app/pythonpath/gunicorn_conf.py"]

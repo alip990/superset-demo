@@ -2,9 +2,15 @@
 .env
 
 # Database dumps are large and hold real data and credential hashes.
-# Only the SQL that builds the BI layer is tracked.
+# Only the SQL that builds the BI layer and the made-up demo data are tracked.
 backups/*.sql
 !backups/02-bi.sql
+!backups/synthetic-bi.sql
+# Metadata backups written by deploy/backup.sh
+*.dump
+
+# Files the CI tests generate (test certificate, proxy config)
+tests/e2e/.work/
 
 # Python and tooling leftovers
 __pycache__/

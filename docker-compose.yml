@@ -1,5 +1,11 @@
 name: superset-demo
 
+# The local demo: built-in demo secrets, admin / admin, plain http, and made-up data when the
+# real dump is not there. For a real deployment use docker-compose.prod.yml (docs/PRODUCTION.md).
+#
+# Everything listens on 127.0.0.1 only. DEMO_BIND=0.0.0.0 in .env opens it to the network;
+# remember that the logins are admin / admin and username = password.
+
 # Keycloak login and the admin API key. All empty by default: then Superset keeps its own login.
 # See keycloak/README.md and .env.example.
 x-auth-env: &auth-env
@@ -12,46 +18,52 @@ x-auth-env: &auth-env
   KEYCLOAK_DEFAULT_ROLE: ${KEYCLOAK_DEFAULT_ROLE:-}
   SUPERSET_ADMIN_API_KEY: ${SUPERSET_ADMIN_API_KEY:-}
   SUPERSET_ADMIN_API_KEY_USER: ${SUPERSET_ADMIN_API_KEY_USER:-}
+  SUPERSET_PASSWORD_LOGIN: ${SUPERSET_PASSWORD_LOGIN:-}
 
+x-superset-env: &superset-env
+  <<: *auth-env
+  # Demo mode: superset/superset_config.py accepts its built-in secrets and plain http.
+  SUPERSET_DEMO: "1"
+  SUPERSET_PUBLIC_URL: ${SUPERSET_PUBLIC_URL:-http://localhost:8088}
+  SUPERSET_EMBED_ORIGINS: ${SUPERSET_EMBED_ORIGINS:-}
+  MAP_TILE_URL: ${MAP_TILE_URL:-}
+  TZ: Asia/Tehran
+
+# The settings files are inside the image, so rebuild after changing them: docker compose up --build -d
 x-superset: &superset
   image: superset-demo:6.1.0-pg
   build: {context: ., dockerfile: superset/Dockerfile}
-  environment:
-    <<: *auth-env
-    SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config.py
-    TZ: Asia/Tehran
-  volumes:
-    - ./superset/superset_config.py:/app/pythonpath/superset_config.py:ro
-    - ./superset/guest_user_attributes.py:/app/pythonpath/guest_user_attributes.py:ro
-    - ./superset/keycloak_auth.py:/app/pythonpath/keycloak_auth.py:ro
+  environment: *superset-env
   depends_on:
     db: {condition: service_healthy}
-    redis: {condition: service_started}
+    redis: {condition: service_healthy}
 
 services:
+  # Superset's own metadata: dashboards, charts, users.
   db:
     image: postgres:16
-    environment: {POSTGRES_USER: postgres, POSTGRES_PASSWORD: postgres}
+    environment: {POSTGRES_USER: postgres, POSTGRES_PASSWORD: postgres, POSTGRES_DB: superset}
     volumes:
-      - ./db/01-init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
       - pgdata:/var/lib/postgresql/data
     ports: ["127.0.0.1:5440:5432"]
-    healthcheck: {test: ["CMD", "pg_isready", "-U", "postgres"], interval: 5s, retries: 20}
+    healthcheck: {test: ["CMD", "pg_isready", "-U", "postgres", "-d", "superset"], interval: 5s, retries: 20}
 
-  # Restored vehicle backup. Schema bi is built by backups/02-bi.sql after the dump.
+  # The vehicle data the charts read. backups/restore.sh loads backups/1may-backup.sql and
+  # builds schema bi from it, or loads the made-up backups/synthetic-bi.sql when there is no dump.
   backup-db:
     image: postgres:14
     environment: {POSTGRES_USER: postgres, POSTGRES_PASSWORD: postgres}
     volumes:
       - ./backups:/backups:ro
       - ./backups/restore.sh:/docker-entrypoint-initdb.d/01-restore.sh:ro
-      - ./backups/02-bi.sql:/docker-entrypoint-initdb.d/02-bi.sql:ro
       - backupdata:/var/lib/postgresql/data
     ports: ["127.0.0.1:5441:5432"]
     healthcheck: {test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], interval: 10s, retries: 120}
 
+  # Caches, rate limits and login sessions.
   redis:
     image: redis:7-alpine
+    healthcheck: {test: ["CMD", "redis-cli", "ping"], interval: 5s, retries: 20}
 
   # Optional single sign-on: docker compose --profile keycloak up -d  (needs .env, see .env.example)
   keycloak:
@@ -70,57 +82,63 @@ services:
     volumes:
       - ./keycloak/realm-superset-demo.json:/opt/keycloak/data/import/realm-superset-demo.json:ro
       - keycloakdata:/opt/keycloak/data/h2
-    ports: ["8180:8080"]
+    ports: ["${DEMO_BIND:-127.0.0.1}:8180:8080"]
     restart: unless-stopped
 
+  # Database migrations, roles, and the admin / admin user. Runs to completion on every start.
   superset-init:
     <<: *superset
-    command: >
-      bash -c "superset db upgrade &&
-               superset fab create-admin --username admin --firstname Admin --lastname User --email admin@example.com --password admin || true;
-               superset init"
+    command: ["python", "/app/pythonpath/init_superset.py"]
+    healthcheck: {disable: true}
 
   superset:
     <<: *superset
-    command: ["/app/.venv/bin/gunicorn", "--bind", "0.0.0.0:8088", "--workers", "1", "--threads", "4", "--timeout", "120", "superset.app:create_app()"]
+    environment:
+      <<: *superset-env
+      SERVER_WORKER_AMOUNT: ${SERVER_WORKER_AMOUNT:-1}
+      SERVER_THREADS_AMOUNT: ${SERVER_THREADS_AMOUNT:-8}
     restart: unless-stopped
-    ports: ["8088:8088"]
+    ports: ["${DEMO_BIND:-127.0.0.1}:8088:8088"]
     depends_on:
       superset-init: {condition: service_completed_successfully}
-    healthcheck: {test: ["CMD", "curl", "-f", "http://localhost:8088/health"], interval: 10s, retries: 30}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:8088/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
 
+  # Creates the datasets, charts, dashboards, roles and demo logins. Runs to completion on every start.
   superset-bootstrap:
     <<: *superset
-    command: python /app/bootstrap_traffic.py
-    volumes:
-      - ./superset/superset_config.py:/app/pythonpath/superset_config.py:ro
-      - ./superset/guest_user_attributes.py:/app/pythonpath/guest_user_attributes.py:ro
-      - ./superset/keycloak_auth.py:/app/pythonpath/keycloak_auth.py:ro
-      - ./superset/bootstrap_traffic.py:/app/bootstrap_traffic.py:ro
+    command: ["python", "/app/pythonpath/bootstrap_traffic.py"]
     environment:
-      <<: *auth-env
-      SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config.py
-      TZ: Asia/Tehran
+      <<: *superset-env
       SUPERSET_URL: http://superset:8088
-      MAP_TILE_URL: "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+    healthcheck: {disable: true}
     depends_on:
       superset: {condition: service_healthy}
       backup-db: {condition: service_healthy}
 
+  # A stand-in for "your application": it embeds the dashboard with a guest token.
   embed-app:
     image: superset-demo:6.1.0-pg
-    command: python /srv/app.py
-    working_dir: /srv
+    command: ["gunicorn", "--chdir", "/srv", "--bind", "0.0.0.0:8090", "--workers", "1", "--threads", "8", "--access-logfile", "-", "app:app"]
     volumes: ["./embed-app:/srv:ro"]
     environment:
+      SUPERSET_DEMO: "1"
       SUPERSET_URL: http://superset:8088
       SUPERSET_PUBLIC_URL: ${SUPERSET_PUBLIC_URL:-http://localhost:8088}
       SUPERSET_ADMIN_API_KEY: ${SUPERSET_ADMIN_API_KEY:-}
       EMBED_DASHBOARD_SLUG: traffic-fa-embedded
       COMPANY_DB_URL: postgresql://bi_reader:bi_reader@backup-db:5432/CrimeManagementDb
     restart: unless-stopped
-    healthcheck: {test: ["CMD", "curl", "-f", "http://localhost:8090/healthz"], interval: 30s, timeout: 10s, retries: 3}
-    ports: ["8090:8090"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:8090/healthz"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    ports: ["${DEMO_BIND:-127.0.0.1}:8090:8090"]
     depends_on:
       superset: {condition: service_healthy}
       superset-bootstrap: {condition: service_completed_successfully}

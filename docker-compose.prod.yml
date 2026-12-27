@@ -1,0 +1,170 @@
+name: superset
+
+# Production: Superset, its metadata database, Redis and a backup job.
+# Read docs/PRODUCTION.md first. Settings come from .env (copy .env.prod.example).
+#
+#   docker compose -f docker-compose.prod.yml up -d --build
+#
+# TLS is not in this file. Superset listens on 127.0.0.1:8088 for your reverse proxy
+# (deploy/nginx.conf.example); it must never be reachable without one.
+
+x-logging: &logging
+  driver: json-file
+  options: {max-size: "20m", max-file: "5"}
+
+# Everything in .env reaches Superset. superset/superset_config.py checks it and refuses to
+# start with a clear message when a secret is missing, too short or a published demo value.
+x-superset: &superset
+  image: ${SUPERSET_IMAGE:-superset-traffic:6.1.0}
+  build: {context: ., dockerfile: superset/Dockerfile}
+  env_file: [.env]
+  environment: &superset-env
+    DATABASE_HOST: ${DATABASE_HOST:-db}
+    DATABASE_NAME: ${DATABASE_NAME:-superset}
+    DATABASE_USER: ${DATABASE_USER:-superset}
+    REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+    TZ: ${TZ:-Asia/Tehran}
+  # The container cannot change its own files, gain privileges or use Linux capabilities.
+  read_only: true
+  tmpfs: ["/tmp", "/app/superset_home"]
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  init: true
+  logging: *logging
+
+services:
+  superset:
+    <<: *superset
+    restart: unless-stopped
+    ports: ["${SUPERSET_BIND:-127.0.0.1}:${SUPERSET_HOST_PORT:-8088}:8088"]
+    depends_on:
+      superset-init: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:8088/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    # Longer than gunicorn's 30 s for requests in flight (superset/gunicorn_conf.py).
+    stop_grace_period: 40s
+    deploy:
+      resources:
+        limits: {memory: "${SUPERSET_MEMORY:-3g}"}
+    networks: [backend, frontend]
+
+  # Database migrations, roles and the first admin. Runs to completion on every `up`,
+  # so an upgraded image migrates the database before the web server starts.
+  superset-init:
+    <<: *superset
+    command: ["python", "/app/pythonpath/init_superset.py"]
+    restart: "no"
+    healthcheck: {disable: true}
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    networks: [backend]
+
+  # Optional, run by hand: creates the traffic datasets, charts, dashboards and roles.
+  #   docker compose -f docker-compose.prod.yml --profile bootstrap run --rm superset-bootstrap
+  # Running it again resets those charts and dashboards to the versions in this repository.
+  superset-bootstrap:
+    <<: *superset
+    profiles: ["bootstrap"]
+    command: ["python", "/app/pythonpath/bootstrap_traffic.py"]
+    environment:
+      <<: *superset-env
+      SUPERSET_URL: http://superset:8088
+    restart: "no"
+    healthcheck: {disable: true}
+    depends_on:
+      superset: {condition: service_healthy}
+    networks: [backend, frontend]
+
+  # Superset's own metadata: dashboards, charts, users, saved database connections.
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${DATABASE_USER:-superset}
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD:?set DATABASE_PASSWORD in .env}
+      POSTGRES_DB: ${DATABASE_NAME:-superset}
+      POSTGRES_INITDB_ARGS: --data-checksums
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    shm_size: 256m
+    stop_grace_period: 60s
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+    deploy:
+      resources:
+        limits: {memory: "${DATABASE_MEMORY:-1g}"}
+    networks: [backend]
+
+  # Caches, rate limits and login sessions. Written to disk, so a restart logs nobody out.
+  # When memory runs out the least recently used keys go first (old cache entries, not live sessions).
+  redis:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --maxmemory
+      - ${REDIS_MAXMEMORY:-256mb}
+      - --maxmemory-policy
+      - allkeys-lru
+      - --appendonly
+      - "yes"
+      - --save
+      - ""
+    user: redis
+    volumes:
+      - redisdata:/data
+    healthcheck: {test: ["CMD", "redis-cli", "ping"], interval: 10s, timeout: 5s, retries: 10}
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    restart: unless-stopped
+    logging: *logging
+    deploy:
+      resources:
+        limits: {memory: "${REDIS_MEMORY:-384m}"}
+    networks: [backend]
+
+  # A dump of the metadata database every BACKUP_INTERVAL_HOURS, kept for BACKUP_KEEP_DAYS.
+  # Point BACKUP_DIR at a disk that is not the database's own (docs/PRODUCTION.md, Backups).
+  db-backup:
+    image: postgres:16
+    entrypoint: ["/bin/bash", "/usr/local/bin/backup.sh"]
+    command: ["loop"]
+    environment:
+      PGHOST: ${DATABASE_HOST:-db}
+      PGDATABASE: ${DATABASE_NAME:-superset}
+      PGUSER: ${DATABASE_USER:-superset}
+      PGPASSWORD: ${DATABASE_PASSWORD:?set DATABASE_PASSWORD in .env}
+      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+    volumes:
+      - ./deploy/backup.sh:/usr/local/bin/backup.sh:ro
+      - ${BACKUP_DIR:-dbbackups}:/backups
+    depends_on:
+      db: {condition: service_healthy}
+    init: true
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+    networks: [backend]
+
+networks:
+  # No route to or from the outside: only these containers can reach the database and Redis.
+  backend:
+    internal: true
+  frontend:
+
+volumes:
+  pgdata:
+  redisdata:
+  dbbackups:

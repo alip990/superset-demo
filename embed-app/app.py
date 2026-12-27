@@ -1,15 +1,25 @@
-"""Host app: pick a real backup user and one company in their subtree, then embed
+"""Host app (demo): pick a real backup user and one company in their subtree, then embed
 the traffic dashboard. The guest token carries no row filter of its own.
 Allowed company ids travel as user.attributes.allowed_companies and are read by
 get_guest_user_attribute('allowed_companies').
 
 Users and companies are the 1 May tables um."User" and um."Company"
 (exposed in CrimeManagementDb as foreign tables). This app does not copy them.
+
+It is a demo and nothing more: anyone who can open it picks any user, with no login. A real
+host app signs its own users in and works out their companies itself. What carries over is
+how the guest token is requested, in `guest_token()` and `superset_call()`.
 """
 import os
+import threading
+
 import psycopg2
 import requests
 from flask import Flask, jsonify, render_template, request, session
+
+if os.environ.get("SUPERSET_DEMO", "").strip().lower() not in {"1", "true", "yes", "on"}:
+    raise RuntimeError("embed-app hands out guest tokens for any company without a login. "
+                       "It is a demo and only starts with SUPERSET_DEMO=1.")
 
 SUPERSET = os.environ.get("SUPERSET_URL", "http://superset:8088")
 SUPERSET_PUBLIC = os.environ.get("SUPERSET_PUBLIC_URL", "http://localhost:8088")
@@ -38,12 +48,12 @@ ORDER BY ct.level, c."Title"
 """
 
 app = Flask(__name__, template_folder=".")
-app.secret_key = "host-app-demo"
+app.secret_key = os.environ.get("EMBED_APP_SECRET_KEY") or "host-app-demo"
 app.config["SESSION_COOKIE_NAME"] = "embed_app_session"
 
 
 def query(sql, params=None):
-    with psycopg2.connect(COMPANY_DB) as conn, conn.cursor() as cur:
+    with psycopg2.connect(COMPANY_DB, connect_timeout=10) as conn, conn.cursor() as cur:
         cur.execute(sql, params)
         return cur.fetchall()
 
@@ -96,6 +106,12 @@ def current_selection():
     return username, company
 
 
+# --- Superset API, server to server ---------------------------------------------------------
+# One signed-in session is kept and shared, instead of a new login for every guest token.
+_lock = threading.Lock()
+_superset = {"session": None, "embedded_uuid": None}
+
+
 def superset_session():
     s = requests.Session()
     s.headers["Referer"] = SUPERSET
@@ -110,8 +126,29 @@ def superset_session():
     return s
 
 
-def embedded_uuid(s):
-    return s.get(f"{SUPERSET}/api/v1/dashboard/{DASHBOARD_SLUG}/embedded", timeout=30).json()["result"]["uuid"]
+def superset_call(method, path, **kwargs):
+    """One API call as the Superset admin. Signs in again once when the token has run out."""
+    kwargs.setdefault("timeout", 30)
+    for attempt in (1, 2):
+        with _lock:
+            if _superset["session"] is None:
+                _superset["session"] = superset_session()
+            s = _superset["session"]
+        r = s.request(method, f"{SUPERSET}{path}", **kwargs)
+        expired = r.status_code == 401 or (r.status_code == 400 and "CSRF" in r.text)
+        if not expired or attempt == 2:
+            r.raise_for_status()
+            return r.json()
+        with _lock:
+            if _superset["session"] is s:
+                _superset["session"] = None
+
+
+def embedded_uuid():
+    # The id of the embedded dashboard never changes once bootstrap has created it.
+    if _superset["embedded_uuid"] is None:
+        _superset["embedded_uuid"] = superset_call("GET", f"/api/v1/dashboard/{DASHBOARD_SLUG}/embedded")["result"]["uuid"]
+    return _superset["embedded_uuid"]
 
 
 @app.get("/healthz")
@@ -125,7 +162,7 @@ def index():
     return render_template(
         "index.html", users=app_users(), admin=ADMIN, current_user=username,
         companies=selectable_companies(username) or [], current_company=company,
-        dashboard_uuid=embedded_uuid(superset_session()), superset_url=SUPERSET_PUBLIC,
+        dashboard_uuid=embedded_uuid(), superset_url=SUPERSET_PUBLIC,
     )
 
 
@@ -164,16 +201,14 @@ def login():
 def guest_token():
     username, company = current_selection()
     allowed = [c["id"] for c in company_subtree(company)]
-    s = superset_session()
     body = {
         "user": {"username": username, "first_name": username, "last_name": "",
                  "attributes": {"allowed_companies": allowed}},
-        "resources": [{"type": "dashboard", "id": embedded_uuid(s)}],
+        "resources": [{"type": "dashboard", "id": embedded_uuid()}],
         "rls": [],
     }
-    r = s.post(f"{SUPERSET}/api/v1/security/guest_token/", json=body, timeout=30)
-    r.raise_for_status()
-    return jsonify(token=r.json()["token"], rls=[], allowed_companies=allowed)
+    token = superset_call("POST", "/api/v1/security/guest_token/", json=body)["token"]
+    return jsonify(token=token, rls=[], allowed_companies=allowed)
 
 
 if __name__ == "__main__":

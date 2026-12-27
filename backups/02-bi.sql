@@ -2,8 +2,10 @@
 -- Flattens the speeding records (CR.DeviceCrime) and joins the company tree and
 -- vehicles from the DeviceManagement DB (via postgres_fdw) so Superset can chart
 -- everything from one database. Superset reads it as the read-only bi_reader.
--- Runs automatically after restore.sh on a fresh backup-db volume; to re-run by hand:
+-- restore.sh runs it after loading the dump on a fresh backup-db volume; to re-run by hand:
 --   docker compose exec -T backup-db psql -U postgres < backups/02-bi.sql
+-- bi_reader gets the demo password below. For real data give it a private one
+-- (ALTER ROLE bi_reader PASSWORD '...') and put that in BI_DATABASE_URI.
 \set ON_ERROR_STOP on
 \connect "CrimeManagementDb"
 

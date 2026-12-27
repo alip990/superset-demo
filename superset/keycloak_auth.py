@@ -8,8 +8,12 @@ before when none of them are set:
   KEYCLOAK_REALM            default "superset-demo"
   KEYCLOAK_CLIENT_ID        default "superset"
   KEYCLOAK_CLIENT_SECRET    required with KEYCLOAK_URL
-  KEYCLOAK_ADMIN_ROLE ...   see ROLE_MAPPING below
+  KEYCLOAK_ROLE_MAPPING     see DEFAULT_ROLE_MAPPING below
   SUPERSET_ADMIN_API_KEY    long random secret (32+ characters); lets scripts call the API as an admin
+  SUPERSET_PASSWORD_LOGIN   1/0: keep Superset's own password login on the API next to Keycloak
+                            (default: on in the demo, off in production)
+
+Every variable can also be given as NAME_FILE, the path of a secret file.
 
 Three things happen in `configure()`:
 
@@ -22,21 +26,26 @@ Three things happen in `configure()`:
 3. The REST API accepts `Authorization: Bearer <SUPERSET_ADMIN_API_KEY>` and acts as
    the Superset user named by SUPERSET_ADMIN_API_KEY_USER (default "admin").
 
-Superset's own tokens from /api/v1/security/login still work: they are signed with
-HS256, so neither of the checks above touches them.
+Superset's own tokens from /api/v1/security/login are signed with HS256, so neither of the
+checks above touches them. In production that password login is switched off while Keycloak
+is on (see SUPERSET_PASSWORD_LOGIN): otherwise a local account would be a way around
+Keycloak's own protections, such as a second factor or its lock-out after wrong passwords.
 """
 from __future__ import annotations
 
 import hmac
 import logging
-import os
 from dataclasses import dataclass, field
 from typing import Any, Mapping
+
+from deploy_settings import Env
 
 log = logging.getLogger("keycloak_auth")
 
 MIN_API_KEY_LENGTH = 32
 ID_TOKEN_SESSION_KEY = "keycloak_id_token"
+# A browser drops a cookie above about 4 KB, so a cookie session only keeps a small ID token.
+MAX_ID_TOKEN_IN_COOKIE = 2000
 # Asymmetric algorithms only. A token that claims HS256 or "none" is never a Keycloak token.
 KEYCLOAK_ALGORITHMS = ["RS256", "RS384", "RS512", "PS256", "ES256"]
 
@@ -61,6 +70,8 @@ class Settings:
     admin_api_key_user: str = "admin"
     registration_role: str = "Public"
     role_mapping: Mapping[str, list[str]] = field(default_factory=lambda: dict(DEFAULT_ROLE_MAPPING))
+    # Superset's own /api/v1/security/login while Keycloak is on.
+    password_login: bool = True
 
     @property
     def keycloak_enabled(self) -> bool:
@@ -96,32 +107,41 @@ def parse_role_mapping(text: str) -> dict[str, list[str]]:
 
 
 def settings_from_env(env: Mapping[str, str] | None = None) -> Settings:
-    env = os.environ if env is None else env
-    url = env.get("KEYCLOAK_URL", "").strip().rstrip("/")
-    internal = env.get("KEYCLOAK_INTERNAL_URL", "").strip().rstrip("/")
-    secret = env.get("KEYCLOAK_CLIENT_SECRET", "")
+    reader = Env(env)
+    insecure_ok = reader.demo or reader.flag("SUPERSET_ALLOW_INSECURE_HTTP")
+    url = reader.text("KEYCLOAK_URL").rstrip("/")
+    secret = reader.text("KEYCLOAK_CLIENT_SECRET")
     if url and not secret:
         raise RuntimeError("KEYCLOAK_URL is set but KEYCLOAK_CLIENT_SECRET is empty")
-    key = env.get("SUPERSET_ADMIN_API_KEY", "").strip()
+    if url.startswith("http://") and not insecure_ok:
+        raise RuntimeError(
+            "KEYCLOAK_URL must start with https:// "
+            "(SUPERSET_ALLOW_INSECURE_HTTP=1 accepts http on a closed network without TLS)"
+        )
+    key = reader.text("SUPERSET_ADMIN_API_KEY")
     if key and len(key) < MIN_API_KEY_LENGTH:
         raise RuntimeError(
             f"SUPERSET_ADMIN_API_KEY must be at least {MIN_API_KEY_LENGTH} characters "
             "(try: python -c 'import secrets; print(secrets.token_urlsafe(48))')"
         )
     mapping = dict(DEFAULT_ROLE_MAPPING)
-    if env.get("KEYCLOAK_ROLE_MAPPING", "").strip():
-        mapping = parse_role_mapping(env["KEYCLOAK_ROLE_MAPPING"])
-    return Settings(
+    if reader.text("KEYCLOAK_ROLE_MAPPING"):
+        mapping = parse_role_mapping(reader.text("KEYCLOAK_ROLE_MAPPING"))
+    settings = Settings(
         keycloak_url=url,
-        keycloak_internal_url=internal,
-        realm=env.get("KEYCLOAK_REALM", "superset-demo").strip() or "superset-demo",
-        client_id=env.get("KEYCLOAK_CLIENT_ID", "superset").strip() or "superset",
+        keycloak_internal_url=reader.text("KEYCLOAK_INTERNAL_URL").rstrip("/"),
+        realm=reader.text("KEYCLOAK_REALM", "superset-demo"),
+        client_id=reader.text("KEYCLOAK_CLIENT_ID", "superset"),
         client_secret=secret,
         admin_api_key=key,
-        admin_api_key_user=env.get("SUPERSET_ADMIN_API_KEY_USER", "admin").strip() or "admin",
-        registration_role=env.get("KEYCLOAK_DEFAULT_ROLE", "Public").strip() or "Public",
+        admin_api_key_user=reader.text("SUPERSET_ADMIN_API_KEY_USER", "admin"),
+        registration_role=reader.text("KEYCLOAK_DEFAULT_ROLE", "Public"),
         role_mapping=mapping,
+        password_login=reader.flag("SUPERSET_PASSWORD_LOGIN", reader.demo),
     )
+    if reader.problems:  # an unreadable NAME_FILE or a flag that is neither 1 nor 0
+        raise RuntimeError("; ".join(reader.problems))
+    return settings
 
 
 # --- claims -> Superset user ---------------------------------------------------------------
@@ -312,9 +332,24 @@ def install_bearer_auth(app: Any, settings: Settings, verifier: KeycloakTokenVer
         csrf.protect = protect
 
 
+def install_password_login_block(app: Any) -> None:
+    """Refuse Superset's own password login on the API (and its token refresh)."""
+    from flask import jsonify, request
+
+    blocked = {"/api/v1/security/login", "/api/v1/security/refresh"}
+
+    def no_password_login():  # noqa: ANN202
+        if request.method == "POST" and request.path.rstrip("/") in blocked:
+            return jsonify(message="Password login is switched off here. Sign in through Keycloak, "
+                                   "or send a Keycloak token or the admin API key."), 403
+        return None
+
+    app.before_request_funcs.setdefault(None, []).insert(0, no_password_login)
+
+
 def build_security_manager():
     """The Superset security manager that reads roles from Keycloak at login."""
-    from flask import redirect, request, session
+    from flask import current_app, redirect, request, session
     from flask_appbuilder import expose
     from flask_appbuilder.security.views import AuthOAuthView
     from flask_login import logout_user
@@ -334,12 +369,22 @@ def build_security_manager():
         keycloak_settings: Settings = Settings()
         authoauthview = KeycloakAuthView
 
+        def set_oauth_session(self, provider: str, oauth_response: Mapping[str, Any]) -> None:
+            # Flask-AppBuilder would keep the access token in the session. Nothing reads it
+            # afterwards, and in a cookie session it can push the cookie past what a browser accepts.
+            if provider != "keycloak":
+                super().set_oauth_session(provider, oauth_response)
+                return
+            session["oauth_provider"] = provider
+
         def get_oauth_user_info(self, provider: str, resp: Mapping[str, Any]):  # noqa: ANN201
             if provider != "keycloak":
                 return super().get_oauth_user_info(provider, resp)
             settings = self.keycloak_settings
-            if resp.get("id_token"):
-                session[ID_TOKEN_SESSION_KEY] = resp["id_token"]
+            # Kept for logout only (see KeycloakAuthView). Without it Keycloak asks "do you want to log out?".
+            id_token = resp.get("id_token") or ""
+            if id_token and (current_app.config.get("SESSION_SERVER_SIDE") or len(id_token) <= MAX_ID_TOKEN_IN_COOKIE):
+                session[ID_TOKEN_SESSION_KEY] = id_token
             claims: dict[str, Any] = dict(resp.get("userinfo") or {})
             access_token = resp.get("access_token")
             if access_token:
@@ -391,6 +436,8 @@ def configure(config: dict[str, Any], env: Mapping[str, str] | None = None) -> S
         if previous is not None:
             previous(app)
         install_bearer_auth(app, settings)
+        if settings.keycloak_enabled and not settings.password_login:
+            install_password_login_block(app)
 
     config["FLASK_APP_MUTATOR"] = mutator
     return settings
