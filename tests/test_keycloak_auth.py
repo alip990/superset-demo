@@ -2,18 +2,15 @@
 import sys
 import time
 import types
-from pathlib import Path
 
 import jwt
+import keycloak_auth as ka
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
-from flask import Flask, g, jsonify
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "superset"))
-import keycloak_auth as ka  # noqa: E402
+from flask import Flask, g, jsonify, session
 
 KEY = "k" * 40
-ISSUER = "http://kc.test/realms/superset-demo"
+ISSUER = "https://kc.test/realms/superset-demo"
 
 
 @pytest.fixture(scope="module")
@@ -35,7 +32,7 @@ class FakeJwks:
 
 
 def make_settings(**overrides):
-    env = {"KEYCLOAK_URL": "http://kc.test", "KEYCLOAK_CLIENT_SECRET": "s", "SUPERSET_ADMIN_API_KEY": KEY}
+    env = {"KEYCLOAK_URL": "https://kc.test", "KEYCLOAK_CLIENT_SECRET": "s", "SUPERSET_ADMIN_API_KEY": KEY}
     env.update(overrides)
     return ka.settings_from_env(env)
 
@@ -72,13 +69,13 @@ def test_short_api_key_is_refused():
 
 def test_keycloak_needs_a_client_secret():
     with pytest.raises(RuntimeError, match="CLIENT_SECRET"):
-        ka.settings_from_env({"KEYCLOAK_URL": "http://kc"})
+        ka.settings_from_env({"KEYCLOAK_URL": "https://kc"})
 
 
 def test_urls_and_trailing_slash():
-    s = ka.settings_from_env({"KEYCLOAK_URL": "http://pub:8180/", "KEYCLOAK_INTERNAL_URL": "http://keycloak:8080/",
+    s = ka.settings_from_env({"KEYCLOAK_URL": "https://pub:8180/", "KEYCLOAK_INTERNAL_URL": "http://keycloak:8080/",
                               "KEYCLOAK_CLIENT_SECRET": "x"})
-    assert s.issuer == "http://pub:8180/realms/superset-demo"
+    assert s.issuer == "https://pub:8180/realms/superset-demo"
     assert s.jwks_url == "http://keycloak:8080/realms/superset-demo/protocol/openid-connect/certs"
     assert s.metadata_url == "http://keycloak:8080/realms/superset-demo/.well-known/openid-configuration"
 
@@ -89,23 +86,17 @@ def test_role_mapping_parse():
         ka.parse_role_mapping("broken")
 
 
-def test_configure_sets_oauth(monkeypatch):
-    class Base:
-        pass
+KEYCLOAK_ENV = {"KEYCLOAK_URL": "https://kc", "KEYCLOAK_CLIENT_SECRET": "x"}
 
-    monkeypatch.setitem(sys.modules, "superset.security", types.SimpleNamespace(SupersetSecurityManager=Base))
-    monkeypatch.setitem(sys.modules, "flask_appbuilder", types.SimpleNamespace(expose=lambda *a, **k: (lambda f: f)))
-    monkeypatch.setitem(sys.modules, "flask_appbuilder.const", types.SimpleNamespace(AUTH_OAUTH=4))
-    monkeypatch.setitem(sys.modules, "flask_appbuilder.security", types.ModuleType("flask_appbuilder.security"))
-    monkeypatch.setitem(sys.modules, "flask_appbuilder.security.views", types.SimpleNamespace(AuthOAuthView=Base))
-    monkeypatch.setitem(sys.modules, "flask_login", types.SimpleNamespace(logout_user=lambda: None))
+
+def test_configure_sets_oauth(superset_stubs):
     config = {}
-    ka.configure(config, {"KEYCLOAK_URL": "http://kc", "KEYCLOAK_CLIENT_SECRET": "x"})
+    ka.configure(config, KEYCLOAK_ENV)
     assert config["AUTH_TYPE"] == 4  # AUTH_OAUTH
     assert config["OAUTH_PROVIDERS"][0]["name"] == "keycloak"
     assert config["AUTH_ROLES_MAPPING"]["superset-admin"] == ["Admin"]
     assert config["AUTH_ROLES_SYNC_AT_LOGIN"] is True
-    assert issubclass(config["CUSTOM_SECURITY_MANAGER"], Base)
+    assert issubclass(config["CUSTOM_SECURITY_MANAGER"], superset_stubs.base)
     assert callable(config["FLASK_APP_MUTATOR"])
 
 
@@ -195,7 +186,7 @@ def test_admin_key_compare():
 
 def test_logout_url():
     url = ka.logout_url(make_settings(), "http://sup/login/")
-    assert url == ("http://kc.test/realms/superset-demo/protocol/openid-connect/logout"
+    assert url == ("https://kc.test/realms/superset-demo/protocol/openid-connect/logout"
                    "?client_id=superset&post_logout_redirect_uri=http%3A%2F%2Fsup%2Flogin%2F")
 
 
@@ -349,3 +340,148 @@ def test_post_with_bad_bearer_still_needs_csrf(csrf_client):
 
 def test_post_without_credentials_still_needs_csrf(csrf_client):
     assert csrf_client.post("/change").status_code == 400
+
+
+# --- production rules ----------------------------------------------------------------------
+
+def test_plain_http_keycloak_is_refused_outside_the_demo():
+    with pytest.raises(RuntimeError, match="https://"):
+        ka.settings_from_env({"KEYCLOAK_URL": "http://kc", "KEYCLOAK_CLIENT_SECRET": "x"})
+
+
+@pytest.mark.parametrize("switch", ["SUPERSET_DEMO", "SUPERSET_ALLOW_INSECURE_HTTP"])
+def test_plain_http_keycloak_is_allowed_when_asked_for(switch):
+    s = ka.settings_from_env({"KEYCLOAK_URL": "http://kc", "KEYCLOAK_CLIENT_SECRET": "x", switch: "1"})
+    assert s.issuer == "http://kc/realms/superset-demo"
+
+
+def test_password_login_is_off_in_production_and_on_in_the_demo():
+    assert make_settings().password_login is False
+    assert make_settings(SUPERSET_DEMO="1").password_login is True
+    assert make_settings(SUPERSET_PASSWORD_LOGIN="1").password_login is True
+    assert make_settings(SUPERSET_DEMO="1", SUPERSET_PASSWORD_LOGIN="0").password_login is False
+
+
+def test_secrets_can_come_from_files(tmp_path):
+    (tmp_path / "client").write_text("from-file\n")
+    (tmp_path / "key").write_text(KEY + "\n")
+    s = ka.settings_from_env({"KEYCLOAK_URL": "https://kc", "KEYCLOAK_CLIENT_SECRET_FILE": str(tmp_path / "client"),
+                              "SUPERSET_ADMIN_API_KEY_FILE": str(tmp_path / "key")})
+    assert s.client_secret == "from-file" and s.admin_api_key == KEY
+
+
+def test_unreadable_secret_file_is_an_error(tmp_path):
+    with pytest.raises(RuntimeError, match="SUPERSET_ADMIN_API_KEY_FILE"):
+        ka.settings_from_env({"SUPERSET_ADMIN_API_KEY_FILE": str(tmp_path / "missing")})
+
+
+def test_flag_that_is_neither_on_nor_off_is_an_error():
+    with pytest.raises(RuntimeError, match="SUPERSET_PASSWORD_LOGIN"):
+        make_settings(SUPERSET_PASSWORD_LOGIN="maybe")
+
+
+# --- Superset's own password login on the API, next to Keycloak ------------------------------
+
+@pytest.fixture()
+def login_app():
+    app = Flask(__name__)
+    app.secret_key = "t"
+
+    @app.post("/api/v1/security/login")
+    def api_login():
+        return jsonify(access_token="t")
+
+    @app.post("/api/v1/security/refresh")
+    def api_refresh():
+        return jsonify(access_token="t")
+
+    @app.get("/api/v1/security/csrf_token/")
+    def csrf_token():
+        return jsonify(result="c")
+
+    return app
+
+
+def test_password_login_block(login_app):
+    ka.install_password_login_block(login_app)
+    client = login_app.test_client()
+    response = client.post("/api/v1/security/login", json={"username": "admin", "password": "x", "provider": "db"})
+    assert response.status_code == 403 and "Keycloak" in response.get_json()["message"]
+    assert client.post("/api/v1/security/refresh").status_code == 403
+    assert client.get("/api/v1/security/csrf_token/").status_code == 200
+
+
+@pytest.mark.parametrize("extra, status", [
+    ({}, 403),  # production: Keycloak is the only way to prove who you are
+    ({"SUPERSET_DEMO": "1"}, 200),
+    ({"SUPERSET_PASSWORD_LOGIN": "1"}, 200),
+])
+def test_keycloak_switches_password_login_off_in_production(superset_stubs, login_app, extra, status):
+    config = {}
+    ka.configure(config, {**KEYCLOAK_ENV, **extra})
+    config["FLASK_APP_MUTATOR"](login_app)
+    assert login_app.test_client().post("/api/v1/security/login", json={}).status_code == status
+
+
+def test_admin_key_without_keycloak_leaves_password_login_alone(login_app):
+    config = {}
+    ka.configure(config, {"SUPERSET_ADMIN_API_KEY": KEY})
+    config["FLASK_APP_MUTATOR"](login_app)
+    assert login_app.test_client().post("/api/v1/security/login", json={}).status_code == 200
+
+
+def test_mutator_keeps_the_one_that_was_there(login_app):
+    seen = []
+    config = {"FLASK_APP_MUTATOR": seen.append}
+    ka.configure(config, {"SUPERSET_ADMIN_API_KEY": KEY})
+    config["FLASK_APP_MUTATOR"](login_app)
+    assert seen == [login_app]
+
+
+# --- what the Keycloak login leaves in the session --------------------------------------------
+
+def keycloak_manager():
+    config = {}
+    ka.configure(config, KEYCLOAK_ENV)
+    return config["CUSTOM_SECURITY_MANAGER"]()
+
+
+def test_access_token_is_not_kept_in_the_session(superset_stubs, login_app):
+    manager = keycloak_manager()
+    with login_app.test_request_context():
+        manager.set_oauth_session("keycloak", {"access_token": "a" * 3000, "id_token": "i"})
+        assert dict(session) == {"oauth_provider": "keycloak"}
+        manager.set_oauth_session("github", {"access_token": "a"})
+        assert manager.base_calls == [("set_oauth_session", "github")]
+
+
+@pytest.mark.parametrize("length, server_side, kept", [
+    (500, False, True),
+    (5000, False, False),  # would push a cookie session past what browsers accept
+    (5000, True, True),  # server-side sessions have no such limit
+])
+def test_id_token_is_kept_for_logout_when_it_fits(superset_stubs, login_app, length, server_side, kept):
+    manager = keycloak_manager()
+    login_app.config["SESSION_SERVER_SIDE"] = server_side
+    response = {"id_token": "i" * length,
+                "userinfo": {"preferred_username": "sara", "realm_access": {"roles": ["superset-gamma"]}}}
+    with login_app.test_request_context():
+        info = manager.get_oauth_user_info("keycloak", response)
+        assert info["username"] == "sara" and info["role_keys"] == ["superset-gamma"]
+        assert (session.get(ka.ID_TOKEN_SESSION_KEY) == "i" * length) is kept
+        assert manager.get_oauth_user_info("github", {}) == {"username": "from-base"}
+
+
+def test_logout_ends_the_keycloak_session_too(superset_stubs, login_app):
+    manager = keycloak_manager()
+    view = manager.authoauthview()
+    view.appbuilder = types.SimpleNamespace(sm=manager)
+    with login_app.test_request_context("/logout/", base_url="https://bi.example.com"):
+        session[ka.ID_TOKEN_SESSION_KEY] = "abc.def.ghi"
+        response = view.logout()
+        location = response.headers["Location"]
+        assert response.status_code == 302 and superset_stubs.logged_out == [True]
+        assert location.startswith("https://kc/realms/superset-demo/protocol/openid-connect/logout?")
+        assert "id_token_hint=abc.def.ghi" in location
+        assert "post_logout_redirect_uri=https%3A%2F%2Fbi.example.com%2Flogin%2F" in location
+        assert ka.ID_TOKEN_SESSION_KEY not in session

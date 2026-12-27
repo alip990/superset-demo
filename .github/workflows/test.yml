@@ -9,9 +9,14 @@ concurrency:
 permissions:
   contents: read
 
+# Every job runs for a push. For a pull request it runs only when the branch comes from a fork,
+# because a branch of this repository was already tested by its push.
 jobs:
-  config:
+  unit:
+    name: Unit tests and static checks
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -21,13 +26,102 @@ jobs:
         run: |
           docker compose config --quiet
           docker compose --profile keycloak config --quiet
-      - name: Python files compile
-        run: python -m py_compile superset/*.py embed-app/*.py tests/*.py
+          cp .env.prod.example .env
+          export DATABASE_PASSWORD=only-for-this-check CI_BI_ADMIN_PASSWORD=x CI_BI_READER_PASSWORD=x
+          docker compose -f docker-compose.prod.yml --profile bootstrap config --quiet
+          docker compose -f docker-compose.prod.yml -f tests/e2e/docker-compose.ci.yml --profile bootstrap config --quiet
+          rm .env
+      - name: Python and shell files have no syntax errors
+        run: |
+          python -m py_compile superset/*.py embed-app/*.py tests/*.py tests/e2e/*.py
+          for script in backups/restore.sh deploy/backup.sh tests/e2e/bi-reader-password.sh; do bash -n "$script"; done
       - name: Lint
         run: |
           pip install ruff==0.8.4
           ruff check --output-format=github .
       - name: Unit tests
         run: |
-          pip install pytest 'pyjwt[crypto]' flask flask-wtf
+          pip install -r tests/requirements.txt
           pytest tests -q
+
+  # The three jobs below build the image, start a whole stack and test it from outside: over
+  # its API and in a real browser (tests/e2e/check.py). Their findings are on the run's summary page.
+  demo:
+    name: Demo stack
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Test tools
+        run: |
+          pip install -r tests/e2e/requirements.txt
+          playwright install --with-deps chromium
+      - name: Start the demo (made-up data, no .env)
+        run: docker compose up --build -d > "$RUNNER_TEMP/up.log" 2>&1 || { tail -n 60 "$RUNNER_TEMP/up.log"; exit 1; }
+      - name: Checks
+        run: python tests/e2e/check.py demo
+      - name: What failed
+        if: failure()
+        run: python tests/e2e/diagnose.py "$RUNNER_TEMP/up.log"
+
+  keycloak:
+    name: Demo stack with Keycloak and the admin API key
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      COMPOSE_PROFILES: keycloak
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Test tools
+        run: |
+          pip install -r tests/e2e/requirements.txt
+          playwright install --with-deps chromium
+      - name: Settings for this run
+        run: python tests/e2e/make_env.py keycloak
+      - name: Start the demo with Keycloak
+        run: docker compose up --build -d > "$RUNNER_TEMP/up.log" 2>&1 || { tail -n 60 "$RUNNER_TEMP/up.log"; exit 1; }
+      - name: Checks
+        run: python tests/e2e/check.py keycloak
+      - name: What failed
+        if: failure()
+        run: python tests/e2e/diagnose.py "$RUNNER_TEMP/up.log"
+
+  production:
+    name: Production stack behind the proxy, over https
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      COMPOSE_FILE: docker-compose.prod.yml:tests/e2e/docker-compose.ci.yml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Test tools
+        run: |
+          pip install -r tests/e2e/requirements.txt
+          playwright install --with-deps chromium
+      - name: Settings, test certificate and host names for this run
+        run: |
+          python tests/e2e/make_env.py production
+          echo "127.0.0.1 bi.example.test app.example.test other.example.test" | sudo tee -a /etc/hosts
+      - name: Start docker-compose.prod.yml with the nginx example in front
+        run: docker compose up --build -d > "$RUNNER_TEMP/up.log" 2>&1 || { tail -n 60 "$RUNNER_TEMP/up.log"; exit 1; }
+      - name: Create the traffic dashboards (bootstrap profile)
+        run: |
+          docker compose --profile bootstrap run --rm superset-bootstrap > "$RUNNER_TEMP/bootstrap.log" 2>&1 \
+            || { tail -n 60 "$RUNNER_TEMP/bootstrap.log"; exit 1; }
+      - name: Checks
+        run: python tests/e2e/check.py production
+      - name: What failed
+        if: failure()
+        run: python tests/e2e/diagnose.py "$RUNNER_TEMP/up.log" "$RUNNER_TEMP/bootstrap.log"

@@ -1,0 +1,36 @@
+# Only for the CI test of docker-compose.prod.yml. It adds what a real installation already
+# has around Superset: the reverse proxy and the BI database.
+#
+#   COMPOSE_FILE=docker-compose.prod.yml:tests/e2e/docker-compose.ci.yml docker compose up -d
+#
+# tests/e2e/make_env.py writes the .env, the test certificate and the proxy settings first.
+
+services:
+  # nginx with deploy/nginx.conf.example, on the host's own ports 80 and 443, reaching Superset
+  # at 127.0.0.1:8088: the same layout as a proxy installed on the server.
+  proxy:
+    image: nginx:1.27-alpine
+    network_mode: host
+    volumes:
+      - ./tests/e2e/.work/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./tests/e2e/.work/tls:/etc/nginx/tls:ro
+    depends_on:
+      superset: {condition: service_healthy}
+
+  # Stands in for the BI database, with the made-up data and a bi_reader password that is not the demo one.
+  bi-db:
+    image: postgres:14
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${CI_BI_ADMIN_PASSWORD:?run tests/e2e/make_env.py production first}
+      BI_READER_PASSWORD: ${CI_BI_READER_PASSWORD:?run tests/e2e/make_env.py production first}
+    volumes:
+      - ./backups:/backups:ro
+      - ./backups/restore.sh:/docker-entrypoint-initdb.d/01-restore.sh:ro
+      - ./tests/e2e/bi-reader-password.sh:/docker-entrypoint-initdb.d/02-bi-reader-password.sh:ro
+    healthcheck: {test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], interval: 5s, retries: 60}
+    networks: [frontend]
+
+  superset-bootstrap:
+    depends_on:
+      bi-db: {condition: service_healthy}
