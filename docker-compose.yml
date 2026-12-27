@@ -79,9 +79,10 @@ services:
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-}
       KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:-}
       SUPERSET_PUBLIC_URL: ${SUPERSET_PUBLIC_URL:-http://localhost:8088}
+    # Its data stays inside the container: `docker compose down` forgets it and the next
+    # start imports the realm file again.
     volumes:
       - ./keycloak/realm-superset-demo.json:/opt/keycloak/data/import/realm-superset-demo.json:ro
-      - keycloakdata:/opt/keycloak/data/h2
     ports: ["${DEMO_BIND:-127.0.0.1}:8180:8080"]
     restart: unless-stopped
 
@@ -147,4 +148,3 @@ services:
 volumes:
   pgdata:
   backupdata:
-  keycloakdata:
