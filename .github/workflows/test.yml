@@ -18,10 +18,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
-          python-version: '3.11'
+          python-version: '3.10'  # the Python inside apache/superset:6.1.0
       - name: Compose files are valid
         run: |
           docker compose config --quiet
@@ -40,9 +40,15 @@ jobs:
           pip install ruff==0.8.4
           ruff check --output-format=github .
       - name: Unit tests
+        shell: bash
         run: |
           pip install -r tests/requirements.txt
-          pytest tests -q
+          if pytest tests -q 2>&1 | tee "$RUNNER_TEMP/pytest.log"; then
+            echo "::notice title=Unit tests::$(tail -n 1 "$RUNNER_TEMP/pytest.log")"
+          else
+            echo "::error title=Unit tests failed::$(tail -n 80 "$RUNNER_TEMP/pytest.log" | sed -e 's/%/%25/g' | sed -z -e 's/\n/%0A/g')"
+            exit 1
+          fi
 
   # The three jobs below build the image, start a whole stack and test it from outside: over
   # its API and in a real browser (tests/e2e/check.py). Their findings are on the run's summary page.
@@ -52,8 +58,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
       - name: Test tools
@@ -76,8 +82,8 @@ jobs:
     env:
       COMPOSE_PROFILES: keycloak
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
       - name: Test tools
@@ -102,8 +108,8 @@ jobs:
     env:
       COMPOSE_FILE: docker-compose.prod.yml:tests/e2e/docker-compose.ci.yml
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
       - name: Test tools

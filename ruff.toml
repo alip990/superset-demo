@@ -1,5 +1,5 @@
 # Catches real mistakes (syntax errors, undefined names, unused imports) without style noise.
-target-version = "py311"
+target-version = "py310"
 line-length = 120
 
 [lint]

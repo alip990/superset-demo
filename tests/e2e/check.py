@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 import requests
 
 import browser as web
-from common import Api, Report, anonymous, output_of, read_env_file, run, wait_for
+from common import Api, Report, anonymous, output_of, read_env_file, run, shorten, wait_for
 
 TOTAL_ROWS = 300_004  # backups/synthetic-bi.sql
 TEHRAN, QOM = 2, 3  # company ids in that file; company 1 is their parent
@@ -133,7 +133,9 @@ def check_logins(report: Report, stack: Stack) -> None:
         report.equal("admin API key acts as its user", stack.api().bearer(stack.api_key).me(),
                      (200, stack.api_key_user))
         wrong_key = stack.api_key[:-1] + ("0" if stack.api_key[-1] != "0" else "1")
-        report.equal("a wrong API key is nobody", stack.api().bearer(wrong_key).me()[0], 401)
+        # 401 from the Keycloak check; without Keycloak Superset takes it for a broken token of its own (422).
+        status, username = stack.api().bearer(wrong_key).me()
+        report.expect("a wrong API key is nobody", status in (401, 422) and not username, f"{status} {username!r}")
     report.equal("no credentials is nobody", stack.api().me()[0], 401)
 
     if not stack.password_login:
@@ -209,13 +211,23 @@ def check_rate_limit(report: Report, stack: Stack) -> None:
     api = stack.api()
     path = "/api/v1/security/login" if stack.password_login else "/api/v1/security/refresh"
     statuses = [api.post(path, json={"username": "nobody", "password": "wrong", "provider": "db"}).status_code
-                for _ in range(45)]
+                for _ in range(75)]
     first_429 = statuses.index(429) if 429 in statuses else None
-    report.note(f"45 wrong logins in a row: first answers {statuses[:3]}, first 429 at attempt "
-                f"{None if first_429 is None else first_429 + 1}")
+    report.note(f"75 wrong logins in a row: first answers {statuses[:3]}, {statuses.count(401)} were tried (401), "
+                f"first 429 at attempt {None if first_429 is None else first_429 + 1}")
     if stack.password_login:
-        report.expect("password guessing on the API is slowed down (429 after 30 a minute)",
-                      first_429 is not None and statuses[0] == 401 and first_429 <= 30, statuses)
+        # 30 a minute, counted per minute from the first attempt. A burst that starts at the end of
+        # one minute can use what is left of it plus the next one, so 60 is the most that get through.
+        report.expect("password guessing on the API is slowed down (30 a minute, then 429)",
+                      first_429 is not None and statuses.count(401) <= 60, statuses)
+
+    if first_429 is not None:
+        # Superset logs every HTTP error with a traceback; refused attempts must not flood the log.
+        log = compose("logs", "--no-color", "--tail", "600", "superset", timeout=120).stdout
+        refused = [line for line in log.splitlines() if "Too Many Requests" in line or "RateLimitExceeded" in line]
+        report.expect("a refused attempt is one log line, not a traceback",
+                      refused and not any("RateLimitExceeded" in line for line in refused),
+                      shorten("\n".join(refused[-8:]), 900) or "nothing about it in the log")
 
 
 # --- the browser -------------------------------------------------------------------------------
@@ -293,7 +305,7 @@ def check_embedding_from_other_sites(report: Report, stack: Stack, admin: Api, u
                           not watch.chart_data and watch.statuses.get("embedded") != 200,
                           f"embedded page answered {watch.statuses.get('embedded')}, chart data {watch.chart_data}")
             report.note(f"not allowed site: embedded page answered {watch.statuses.get('embedded')}; "
-                        f"browser said: {watch.violations[:2]}")
+                        f"browser said: {[str(violation) for violation in watch.violations[:2]]}")
             context.close()
 
 

@@ -8,15 +8,24 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import json
+from collections import Counter
+from dataclasses import dataclass
 from typing import Iterator
 from urllib.parse import urlsplit
 
+import requests
 from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
 from common import REPO, Report
 
 # Requests the policy is meant to stop: Superset's telemetry pixel. Seeing it blocked is the proof.
 BLOCKED_ON_PURPOSE = ("scarf.sh",)
+
+# A library asking the browser "may I use eval?" before it decides how to work (zod, which
+# Superset ships, does this on every page). The call evaluates an empty string inside try/catch,
+# so the policy answering no costs nothing. Any other blocked eval is real work and a failure.
+EVAL_QUESTIONS = ('Function("")',)
 
 # A 1x1 transparent PNG, answered in place of every map tile so the tests never load the
 # public OpenStreetMap server.
@@ -27,9 +36,51 @@ TILE = base64.b64decode(
 # Reports every policy violation on the console in a fixed form, whatever wording Chromium uses.
 REPORT_VIOLATIONS = """
 document.addEventListener('securitypolicyviolation', (e) => {
-  console.warn('CSPV|' + e.effectiveDirective + '|' + e.blockedURI + '|' + e.documentURI);
+  console.warn('CSPV|' + JSON.stringify([e.effectiveDirective, e.blockedURI, e.documentURI,
+                                         e.sourceFile || '', e.lineNumber || 0, e.columnNumber || 0]));
 });
 """
+
+
+@dataclass(frozen=True)
+class Violation:
+    """Something the browser refused because of the Content-Security-Policy."""
+
+    directive: str  # "" when only the browser's own console message is known
+    blocked: str  # an address, "eval", "inline", or that console message
+    page: str = ""  # path of the document it happened in
+    source: str = ""  # the script that asked, when the browser names it
+    line: int = 0
+    column: int = 0
+
+    def __str__(self) -> str:
+        if not self.directive:
+            return self.blocked
+        by = f" by {urlsplit(self.source).path.rsplit('/', 1)[-1]}:{self.line}:{self.column}" if self.source else ""
+        return f"{self.directive} blocked {self.blocked} on {self.page}{by}"
+
+    def wanted(self) -> bool:
+        return any(host in self.blocked for host in BLOCKED_ON_PURPOSE)
+
+
+_sources: dict[str, list[str]] = {}
+
+
+def code_at(violation: Violation, around: int = 140) -> str:
+    """The piece of the script the browser pointed at ("" when it cannot be fetched)."""
+    if not violation.source.startswith("http") or not violation.line:
+        return ""
+    if violation.source not in _sources:
+        try:
+            answer = requests.get(violation.source, timeout=60, verify=False)
+            _sources[violation.source] = answer.text.splitlines() if answer.ok else []
+        except requests.RequestException:
+            _sources[violation.source] = []
+    lines = _sources[violation.source]
+    if violation.line > len(lines):
+        return ""
+    text = lines[violation.line - 1]
+    return text[max(0, violation.column - around):violation.column + around]
 
 
 class Watch:
@@ -40,7 +91,7 @@ class Watch:
         self.statuses: dict[str, int] = {}  # "bundle", "font", "embedded" -> status
         self.server_errors: list[str] = []
         self.client_errors: list[str] = []
-        self.violations: list[str] = []
+        self.violations: list[Violation] = []
         self.page_errors: list[str] = []
         page.on("response", self._response)
         page.on("console", self._console)
@@ -65,17 +116,31 @@ class Watch:
     def _console(self, message) -> None:  # noqa: ANN001
         text = message.text
         if text.startswith("CSPV|"):
-            _, directive, blocked, document = (text.split("|", 3) + ["", "", ""])[:4]
-            self.violations.append(f"{directive} blocked {blocked or 'inline'} on {urlsplit(document).path or document}")
+            directive, blocked, document, source, line, column = json.loads(text[5:])
+            self.violations.append(Violation(directive, blocked or "inline", urlsplit(document).path or document,
+                                             source, int(line), int(column)))
         elif "Content Security Policy" in text or "Content-Security-Policy" in text:
-            self.violations.append(text[:300])
+            self.violations.append(Violation("", text[:300]))
 
-    def unexpected_violations(self) -> list[str]:
-        found = [v for v in self.violations if not any(host in v for host in BLOCKED_ON_PURPOSE)]
-        return list(dict.fromkeys(found))
-
-    def blocked_on_purpose(self) -> int:
-        return sum(1 for v in self.violations if any(host in v for host in BLOCKED_ON_PURPOSE))
+    def sorted_violations(self) -> tuple[list[str], list[str]]:
+        """(what should not have been blocked, what was blocked as intended), each kind with its count."""
+        reported = Counter(violation for violation in self.violations if violation.directive)
+        if not reported:  # nothing arrived in the fixed form: go by the browser's own console wording
+            return [violation.blocked for violation in dict.fromkeys(self.violations) if not violation.wanted()], []
+        unexpected, intended = [], []
+        telemetry = sum(times for violation, times in reported.items() if violation.wanted())
+        if telemetry:
+            intended.append(f"{telemetry} x telemetry")
+        for violation, times in reported.items():
+            if violation.wanted():
+                continue
+            code = code_at(violation) if violation.blocked == "eval" else ""
+            if any(question in code for question in EVAL_QUESTIONS):
+                script = urlsplit(violation.source).path.rsplit("/", 1)[-1]
+                intended.append(f"{times} x a library asking whether eval is allowed ({script})")
+            else:
+                unexpected.append(f"{times} x {violation}" + (f": ...{code}..." if code else ""))
+        return unexpected, intended
 
     def wait_for_charts(self, page: Page, *, first: float = 120, quiet: float = 6, longest: float = 240) -> None:
         """Wait for the first chart data answer, then until no new one has arrived for `quiet` seconds."""
@@ -98,15 +163,16 @@ def judge(report: Report, what: str, watch: Watch, *, need_bundle: bool = True, 
     good = [status for status in watch.chart_data if status == 200]
     report.expect(f"{what}: charts received their data", good and len(good) == len(watch.chart_data),
                   f"chart data answers: {watch.chart_data or 'none'}")
-    report.expect(f"{what}: nothing blocked by the Content-Security-Policy", not watch.unexpected_violations(),
-                  "; ".join(watch.unexpected_violations())[:900])
+    unexpected, intended = watch.sorted_violations()
+    report.expect(f"{what}: the Content-Security-Policy blocks nothing the page needs", not unexpected,
+                  "; ".join(unexpected)[:1500])
     report.expect(f"{what}: no server errors", not watch.server_errors, "; ".join(watch.server_errors[:8]))
     if need_bundle:
         report.equal(f"{what}: Jalali plugin bundle loaded", watch.statuses.get("bundle"), 200)
     if need_font:
         report.equal(f"{what}: Vazirmatn font served by Superset itself", watch.statuses.get("font"), 200)
     report.note(f"{what}: {len(watch.chart_data)} chart data answers, "
-                f"{watch.blocked_on_purpose()} telemetry requests blocked on purpose, "
+                f"blocked on purpose: {'; '.join(intended) or 'nothing'}, "
                 f"{len(watch.client_errors)} answers 4xx {sorted(set(watch.client_errors))[:6]}, "
                 f"{len(watch.page_errors)} script errors {watch.page_errors[:2]}")
 

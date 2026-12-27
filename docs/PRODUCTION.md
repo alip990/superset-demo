@@ -105,7 +105,7 @@ One of these must be there, or `superset-init` stops: an admin password, Keycloa
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SERVER_WORKER_AMOUNT` | `2` | gunicorn processes, about 500 MB each. |
+| `SERVER_WORKER_AMOUNT` | `2` | gunicorn processes. About 250 MB each when idle, more while they handle large query results. |
 | `SERVER_THREADS_AMOUNT` | `8` | Threads per process: requests served at the same time = processes x threads. |
 | `GUNICORN_TIMEOUT` | `120` | Seconds before a request is given up. Keep the proxy's timeout a little above it. |
 | `DATABASE_POOL_SIZE` | threads | Metadata connections kept per process. At most processes x (pool + 5) are opened. |
@@ -140,7 +140,8 @@ the same. Two things to keep:
   API is refused while Keycloak is on (see `SUPERSET_PASSWORD_LOGIN`).
 * **Admin API key.** `Authorization: Bearer <key>` on any API call. Send it only from servers,
   never from a browser. For a script that needs fewer rights, prefer a Keycloak service account
-  with its own role.
+  with its own role. A wrong key is answered `422` with `Not enough segments`: Superset takes
+  it for a broken token of its own.
 
 ## Embedding in your application
 
@@ -169,6 +170,9 @@ font CDN. Two consequences:
   names the blocked address.
 * Superset's own usage-statistics image (`apachesuperset.gateway.scarf.sh`) is blocked on
   purpose. It shows as one harmless console message.
+* `eval` is not allowed. One library inside Superset asks the browser on every page whether it
+  may use it, is told no and works without. The browser's developer tools list that question
+  as a blocked `eval`; nothing is lost.
 
 To try a change without breaking anything, set `SUPERSET_CSP_REPORT_URI` and
 `SUPERSET_CSP_REPORT_ONLY=1`: the browser then reports what it would have blocked.
@@ -229,6 +233,8 @@ succeeded. Expect about a minute without service while the new one starts.
 * `GET /health` answers `OK`; the container health check uses it.
 * Logs go to the container log, rotated at 5 x 20 MB. Each request line starts with the
   visitor's address as the proxy reported it and ends with the seconds it took.
+* An error below 500 (a page that does not exist, a login attempt over the limit) is one log
+  line. Errors from 500 up are logged with their traceback.
 * `docker compose stop` gives requests in flight 30 seconds to finish.
 
 ## More than one server
