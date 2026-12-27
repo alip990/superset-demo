@@ -24,9 +24,10 @@ docker compose --profile keycloak up --build -d
 * Superset: http://localhost:8088, now with **Sign in with Keycloak**
 * Keycloak admin console: http://localhost:8180 (user `admin`, password `KEYCLOAK_ADMIN_PASSWORD`)
 
-The realm `superset-demo` is imported from `keycloak/realm-superset-demo.json` the first
-time Keycloak starts (volume `keycloakdata`). Change the file, then
-`docker volume rm superset-demo_keycloakdata` to import it again.
+The realm `superset-demo` is imported from `keycloak/realm-superset-demo.json` when the
+Keycloak container is created, and Keycloak keeps its data inside that container. After
+changing the file, or to start over, recreate it:
+`docker compose --profile keycloak up -d --force-recreate keycloak`.
 
 Demo users (password = username; **demo only, remove them for real use**):
 
