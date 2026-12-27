@@ -1,6 +1,6 @@
 # For the unit tests:  pip install -r tests/requirements.txt && pytest tests
 # The library versions are the ones in the apache/superset:6.1.0 image, so the tests exercise
-# the same Flask, flask-session, flask-talisman and flask-limiter that run in production.
+# the same Flask, flask-session, Flask-Login, flask-talisman and flask-limiter that run in production.
 pytest==8.3.4
 pyjwt[crypto]==2.10.1
 flask==2.3.3
@@ -8,5 +8,6 @@ flask-wtf==1.2.2
 redis==5.3.1
 msgspec==0.19.0
 flask-session==0.8.0
+flask-login==0.6.3
 flask-talisman==1.1.0
 flask-limiter==3.12

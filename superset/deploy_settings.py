@@ -291,6 +291,57 @@ def tolerant_session_encoder(app: Any) -> None:
         serializer.encoder = msgspec.msgpack.Encoder(enc_hook=str)
 
 
+def end_sessions_at_logout(app: Any) -> None:
+    """Server-side sessions: logging out deletes the session, and nothing brings it back.
+
+    Flask-Login only takes the user out of the session, and flask-session writes the whole
+    session again at the end of every request. A request that started before the logout and
+    ends after it (a slow chart query, say) would write the signed-in session back: the user
+    who just logged out is signed in again, and so is anybody holding the old cookie.
+
+    So the session is deleted from Redis the moment the user logs out, and a request no longer
+    creates the session it read: if that session changed it is replaced only while it is still
+    there, and if it did not change only its expiry is renewed. The second half also keeps a
+    request that changed nothing from undoing what another request wrote in the meantime.
+    """
+    interface = app.session_interface
+    client = getattr(interface, "client", None)
+    if not app.config.get("SESSION_SERVER_SIDE") or client is None:
+        return
+    from flask import session
+    from flask_login import user_logged_out
+
+    open_session = interface.open_session
+
+    def open_and_note(app: Any, request: Any) -> Any:
+        opened = open_session(app, request)
+        # flask-session answers an id it does not know with an empty session under a new id.
+        opened.read_from = interface.key_prefix + opened.sid if opened else None
+        return opened
+
+    def write(lifetime: Any, saved: Any, store_id: str) -> None:
+        seconds = int(lifetime.total_seconds())
+        if getattr(saved, "read_from", None) != store_id:
+            client.set(name=store_id, value=interface.serializer.encode(saved), ex=seconds)  # a new session
+        elif saved.modified:
+            client.set(name=store_id, value=interface.serializer.encode(saved), ex=seconds, xx=True)  # if it exists
+        else:
+            client.expire(store_id, seconds)
+
+    def end_session(sender: Any, **extra: Any) -> None:
+        sid = getattr(session, "sid", None)
+        if sid:
+            client.delete(interface.key_prefix + sid)
+        clear_cookie = session.get("_remember")  # Flask-Login's note to itself: drop the "remember me" cookie
+        session.clear()
+        if clear_cookie:
+            session["_remember"] = clear_cookie
+
+    interface.open_session = open_and_note
+    interface._upsert_session = write
+    user_logged_out.connect(end_session, app, weak=False)
+
+
 def limit_api_logins(app: Any, limiter: Any, rate: str) -> None:
     """Put the login rate limit on the API's password login as well.
 

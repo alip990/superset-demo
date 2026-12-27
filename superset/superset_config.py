@@ -72,8 +72,8 @@ SESSION_COOKIE_SAMESITE = REMEMBER_COOKIE_SAMESITE = samesite
 # How long a login lasts. Server-side sessions renew it on every request.
 PERMANENT_SESSION_LIFETIME = 3600 * env.integer("SUPERSET_SESSION_HOURS", 12, minimum=1, maximum=744)
 if env.flag("SUPERSET_SERVER_SIDE_SESSIONS", True):
-    # The cookie holds a random id and the session itself stays in Redis: logging out really
-    # ends it, and nothing about the user (or a Keycloak token) travels in the cookie.
+    # The cookie holds a random id and the session itself stays in Redis: logging out deletes
+    # it there, and nothing about the user (or a Keycloak token) travels in the cookie.
     from redis import Redis
 
     SESSION_SERVER_SIDE = True
@@ -149,6 +149,7 @@ def FLASK_APP_MUTATOR(app):  # noqa: N802
 
     install()
     settings.tolerant_session_encoder(app)
+    settings.end_sessions_at_logout(app)
     settings.limit_api_logins(app, appbuilder.sm.limiter, AUTH_RATE_LIMIT)
 
 

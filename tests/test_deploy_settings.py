@@ -393,9 +393,203 @@ def test_server_side_sessions_accept_lazy_strings():
 
 def test_cookie_sessions_are_left_alone():
     app = Flask(__name__)
-    before = app.session_interface
+    before = app.session_interface, dict(vars(app.session_interface))
     ds.tolerant_session_encoder(app)
-    assert app.session_interface is before
+    ds.end_sessions_at_logout(app)
+    assert (app.session_interface, vars(app.session_interface)) == before
+
+
+# --- logging out with server-side sessions ------------------------------------------------------
+
+def memory_redis():
+    redis = pytest.importorskip("redis")
+
+    class MemoryRedis(redis.Redis):
+        """What the sessions use of Redis, kept in a dict: GET, SET (with its XX option), EXPIRE and DEL."""
+
+        def __init__(self):
+            super().__init__()  # opens no connection
+            self.kept, self.written = {}, 0
+
+        def get(self, name):
+            return self.kept.get(name)
+
+        def set(self, name, value, ex=None, xx=False, **options):
+            if xx and name not in self.kept:
+                return None
+            self.kept[name] = value
+            self.written += 1
+            return True
+
+        def expire(self, name, time, **options):
+            return name in self.kept
+
+        def delete(self, *names):
+            return sum(self.kept.pop(name, None) is not None for name in names)
+
+    return MemoryRedis()
+
+
+def app_with_logins(protected=True):
+    """flask-session and Flask-Login, set up the way Superset has them."""
+    flask_session = pytest.importorskip("flask_session")
+    flask_login = pytest.importorskip("flask_login")
+    from flask import request, session
+
+    store = memory_redis()
+    app = Flask(__name__)
+    app.config.update(SECRET_KEY="t", SESSION_SERVER_SIDE=True, SESSION_TYPE="redis", SESSION_REDIS=store,
+                      SESSION_KEY_PREFIX="superset_session:", SESSION_PERMANENT=True)
+    flask_session.Session(app)
+    logins = flask_login.LoginManager(app)
+
+    class User(flask_login.UserMixin):
+        id = "7"
+
+    logins.user_loader(lambda user_id: User())
+
+    @app.get("/visit")
+    def visit():
+        session["csrf_token"] = "c"  # Superset keeps more than the login in the session
+        return "welcome"
+
+    @app.get("/in")
+    def sign_in():
+        session["csrf_token"] = "c"
+        flask_login.login_user(User(), remember=bool(request.args.get("remember")))
+        return "in"
+
+    @app.get("/out")
+    def sign_out():
+        flask_login.logout_user()
+        return "out"
+
+    @app.get("/me")
+    def me():
+        return "7" if flask_login.current_user.is_authenticated else "nobody"
+
+    if protected:
+        ds.end_sessions_at_logout(app)
+    return app, store
+
+
+def who_is(app, cookie):
+    """Whoever sends this session cookie, from a browser that has nothing else."""
+    replay = app.test_client()
+    replay.set_cookie("session", cookie)
+    return replay.get("/me").text
+
+
+def while_a_request_is_running(app, cookie, meanwhile):
+    """A request of that session starts, `meanwhile` happens, then the request ends."""
+    running = app.test_request_context("/me", headers={"Cookie": f"session={cookie}"})
+    running.push()  # the request has read the session as it is now
+    try:
+        meanwhile()
+        app.process_response(app.response_class("done"))  # the request ends and saves the session it read
+    finally:
+        running.pop()
+
+
+def logout_while_a_request_is_running(protected, changes_the_session=False):
+    """Returns who the old cookie is once that request has ended."""
+    from flask import session
+
+    app, store = app_with_logins(protected)
+    browser = app.test_client()
+    browser.get("/in")
+    cookie = browser.get_cookie("session").value
+
+    def meanwhile():
+        browser.get("/out")
+        if changes_the_session:
+            session["seen"] = True  # the running request's own session
+
+    while_a_request_is_running(app, cookie, meanwhile)
+    return who_is(app, cookie)
+
+
+def test_flask_session_alone_lets_a_running_request_undo_the_logout():
+    assert logout_while_a_request_is_running(protected=False) == "7"  # the reason for end_sessions_at_logout
+
+
+@pytest.mark.parametrize("changes_the_session", [False, True])
+def test_a_running_request_cannot_undo_the_logout(changes_the_session):
+    assert logout_while_a_request_is_running(True, changes_the_session) == "nobody"
+
+
+def test_logging_out_deletes_the_session_and_the_cookie():
+    app, store = app_with_logins()
+    browser = app.test_client()
+    browser.get("/in")
+    cookie = browser.get_cookie("session").value
+    assert list(store.kept) == [f"superset_session:{cookie}"] and who_is(app, cookie) == "7"
+
+    browser.get("/out")
+    assert store.kept == {} and browser.get_cookie("session") is None
+    assert who_is(app, cookie) == "nobody" and store.kept == {}
+
+
+def test_sessions_work_as_before_apart_from_that():
+    app, store = app_with_logins()
+    browser, other = app.test_client(), app.test_client()
+    assert browser.get("/me").text == "nobody" and store.kept == {}  # a visitor who keeps nothing is not stored
+    browser.get("/in")
+    other.get("/in")
+    assert browser.get("/me").text == "7" and other.get("/me").text == "7" and len(store.kept) == 2
+    assert browser.get_cookie("session").value != other.get_cookie("session").value
+
+    browser.get("/out")  # ends this browser's session only
+    assert browser.get("/me").text == "nobody" and other.get("/me").text == "7" and len(store.kept) == 1
+    browser.get("/in")  # and signing in again starts a new one
+    assert browser.get("/me").text == "7" and len(store.kept) == 2
+
+
+def test_a_running_request_cannot_undo_a_login_either():
+    app, store = app_with_logins()
+    browser = app.test_client()
+    browser.get("/visit")
+    cookie = browser.get_cookie("session").value
+    while_a_request_is_running(app, cookie, lambda: browser.get("/in"))
+    assert browser.get_cookie("session").value == cookie and browser.get("/me").text == "7"
+
+
+@pytest.mark.parametrize("changes_the_session", [False, True])
+def test_a_session_that_expired_meanwhile_is_not_written_again(changes_the_session):
+    from flask import session
+
+    app, store = app_with_logins()
+    browser = app.test_client()
+    browser.get("/in")
+    cookie = browser.get_cookie("session").value
+
+    def meanwhile():
+        store.kept.clear()  # Redis dropped the key: its time was up
+        if changes_the_session:
+            session["seen"] = True
+
+    while_a_request_is_running(app, cookie, meanwhile)
+    assert store.kept == {} and who_is(app, cookie) == "nobody"
+
+
+def test_an_unchanged_session_is_kept_alive_without_being_written_again():
+    app, store = app_with_logins()
+    browser = app.test_client()
+    browser.get("/in")
+    written = store.written
+    assert [browser.get("/me").text for _ in range(3)] == ["7", "7", "7"]
+    assert store.written == written
+    browser.get("/visit")  # this one changes the session
+    assert store.written == written + 1 and browser.get("/me").text == "7"
+
+
+def test_logging_out_still_drops_the_remember_me_cookie():
+    app, store = app_with_logins()
+    browser = app.test_client()
+    browser.get("/in?remember=1")
+    assert browser.get_cookie("remember_token") is not None
+    browser.get("/out")
+    assert browser.get_cookie("remember_token") is None and browser.get("/me").text == "nobody"
 
 
 class RecordingLimiter:
