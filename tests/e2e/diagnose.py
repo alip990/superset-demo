@@ -3,7 +3,8 @@
     python tests/e2e/diagnose.py [file with the output of the failed command]
 
 One annotation with the state of the containers and the end of that output, then one per
-service with the end of its log.
+service with the end of its log (without the requests that only fill it: static files, health
+checks and the login attempts of the rate limit check).
 """
 from __future__ import annotations
 
@@ -13,8 +14,12 @@ from pathlib import Path
 from common import annotate, run
 
 
+NOISE = ('"GET /static/', '"GET /health ', '"POST /api/v1/security/login ', '"POST /api/v1/security/refresh ')
+
+
 def tail(text: str, lines: int = 40, width: int = 260) -> str:
-    return "\n".join(line[:width] for line in text.strip().splitlines()[-lines:])
+    kept = [line for line in text.strip().splitlines() if not any(word in line for word in NOISE)]
+    return "\n".join(line[:width] for line in kept[-lines:])
 
 
 def main() -> None:
@@ -28,7 +33,7 @@ def main() -> None:
 
     services = run(["docker", "compose", "ps", "-a", "--services"], timeout=120).stdout.split()
     for service in services[:10]:  # GitHub keeps ten annotations of a kind per step
-        logs = run(["docker", "compose", "logs", "--no-color", "--no-log-prefix", "--tail", "60", service], timeout=120)
+        logs = run(["docker", "compose", "logs", "--no-color", "--no-log-prefix", "--tail", "400", service], timeout=120)
         annotate("warning", f"log of {service}", tail(f"{logs.stdout}\n{logs.stderr}", 35) or "(empty)")
 
 

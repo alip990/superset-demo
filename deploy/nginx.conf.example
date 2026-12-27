@@ -33,5 +33,12 @@ server {
         # A little above GUNICORN_TIMEOUT (120 s), so a slow chart ends with Superset's own message.
         proxy_read_timeout 130s;
         proxy_send_timeout 130s;
+
+        # Room for Superset's response headers. The Content-Security-Policy is long, and the
+        # logout redirect to Keycloak carries an ID token in its address: with nginx's default
+        # of one 4k or 8k buffer such an answer can become "502 upstream sent too big header".
+        proxy_buffer_size       16k;
+        proxy_buffers           8 16k;
+        proxy_busy_buffers_size 32k;
     }
 }

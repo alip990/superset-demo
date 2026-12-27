@@ -133,15 +133,17 @@ the same. Two things to keep:
 
 ## Logins
 
-* **Local accounts.** Sessions live in Redis and the cookie holds only a random id, so logging
-  out really ends the session. To log everybody out: `docker compose -f docker-compose.prod.yml
-  exec redis redis-cli -n 2 flushdb`.
+* **Local accounts.** Sessions live in Redis and the cookie holds only a random id. Logging out
+  deletes the session there, and a request that was still running at that moment cannot bring
+  it back. To log everybody out: `docker compose -f docker-compose.prod.yml exec redis
+  redis-cli -n 2 flushdb`.
 * **Keycloak.** Roles come from Keycloak at every login. Superset's own password login on the
-  API is refused while Keycloak is on (see `SUPERSET_PASSWORD_LOGIN`).
+  API is refused while Keycloak is on (see `SUPERSET_PASSWORD_LOGIN`). A Keycloak token that
+  is not accepted on the API is answered `401` with the reason, or `503` while Keycloak cannot
+  be reached for its signing keys. The keys are kept for five minutes.
 * **Admin API key.** `Authorization: Bearer <key>` on any API call. Send it only from servers,
   never from a browser. For a script that needs fewer rights, prefer a Keycloak service account
-  with its own role. A wrong key is answered `422` with `Not enough segments`: Superset takes
-  it for a broken token of its own.
+  with its own role. A wrong key is answered `401`.
 
 ## Embedding in your application
 
@@ -274,5 +276,6 @@ Every push runs four jobs on GitHub Actions (`.github/workflows/test.yml`):
 
 The last three build the image, start everything and check it from outside, over the API and
 in a real browser: logins, row counts per company, the embedded dashboard, the response headers,
-that nothing is blocked by the Content-Security-Policy, that logging out ends the session, the
-login rate limit, a backup restored into an empty database, and that unsafe settings are refused.
+that nothing is blocked by the Content-Security-Policy, that logging out ends the session (also
+while another request of that session is still running), the login rate limit, a backup restored
+into an empty database, and that unsafe settings are refused.

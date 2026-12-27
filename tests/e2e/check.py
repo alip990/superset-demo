@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -133,9 +134,7 @@ def check_logins(report: Report, stack: Stack) -> None:
         report.equal("admin API key acts as its user", stack.api().bearer(stack.api_key).me(),
                      (200, stack.api_key_user))
         wrong_key = stack.api_key[:-1] + ("0" if stack.api_key[-1] != "0" else "1")
-        # 401 from the Keycloak check; without Keycloak Superset takes it for a broken token of its own (422).
-        status, username = stack.api().bearer(wrong_key).me()
-        report.expect("a wrong API key is nobody", status in (401, 422) and not username, f"{status} {username!r}")
+        report.equal("a wrong API key is refused", stack.api().bearer(wrong_key).me(), (401, ""))
     report.equal("no credentials is nobody", stack.api().me()[0], 401)
 
     if not stack.password_login:
@@ -232,6 +231,33 @@ def check_rate_limit(report: Report, stack: Stack) -> None:
 
 # --- the browser -------------------------------------------------------------------------------
 
+ACCESS_LINE = re.compile(r':(?P<time>\d\d:\d\d:\d\d) [^\]]*\] "(?P<method>[A-Z]+) (?P<path>[^ ?"]+)[^"]*" (?P<status>\d+) '
+                         r'\S+ "[^"]*" "(?P<agent>[^"]*)" (?P<took>[\d.]+)')
+
+
+def superset_log_since(started: float) -> str:
+    """What Superset logged since then, for the detail of a failed check: its requests (without
+    static files and query strings) and every line that is not a request."""
+    seconds = int(time.time() - started) + 3
+    log = compose("logs", "--no-color", "--no-log-prefix", "--since", f"{seconds}s", "superset", timeout=120)
+    lines = []
+    for line in output_of(log).splitlines():
+        request = ACCESS_LINE.search(line)
+        if request is None:
+            lines.append(line.strip()[:200])
+        elif not request["path"].startswith("/static/"):
+            agent = "browser" if "Mozilla" in request["agent"] else request["agent"].split("/")[0]
+            lines.append(f"{request['time']} {request['method']} {request['path']} {request['status']} "
+                         f"{float(request['took']):.3f}s {agent}")
+    return "\n".join(line for line in lines[-25:] if line)
+
+
+def who_is(stack: Stack, session_id: str) -> tuple[int, str]:
+    """Whoever sends this session cookie and nothing else."""
+    response = stack.api().get("/api/v1/me/", cookies={"session": session_id})
+    return response.status_code, response.json().get("result", {}).get("username", "") if response.ok else ""
+
+
 def check_session(report: Report, stack: Stack, context, page, username: str) -> None:  # noqa: ANN001
     """The session cookie holds an id only, and logging out really ends the session."""
     cookie = web.session_cookie(context, stack.base)
@@ -241,15 +267,86 @@ def check_session(report: Report, stack: Stack, context, page, username: str) ->
     report.equal("session cookie: HttpOnly", cookie.get("httpOnly"), True)
     report.equal("session cookie: SameSite", cookie.get("sameSite"), "Lax")
     report.equal("session cookie: HTTPS-only exactly when served over https", cookie.get("secure"), stack.https)
+    report.equal("the cookie is the login", who_is(stack, value), (200, username))
 
-    def who() -> tuple[int, str]:
-        response = stack.api().get("/api/v1/me/", cookies={"session": value})
-        return response.status_code, response.json().get("result", {}).get("username", "") if response.ok else ""
+    started, pages = time.time(), []
 
-    report.equal("the cookie is the login", who(), (200, username))
+    def note_page(response) -> None:  # noqa: ANN001
+        if response.request.is_navigation_request() and response.frame == page.main_frame:
+            pages.append(f"{response.status} {response.url.split('?')[0]}")
+
+    page.on("response", note_page)
     page.goto(f"{stack.base}/logout/", wait_until="domcontentloaded")
+    at_once = who_is(stack, value)
     page.wait_for_timeout(1500)
-    report.equal("after logout the same cookie is nobody", who()[0], 401)
+    page.remove_listener("response", note_page)
+    later = who_is(stack, value)
+    kept = web.session_cookie(context, stack.base).get("value", "")
+    if not report.expect(
+            "after logout the same cookie is nobody", at_once[0] == 401 and later[0] == 401,
+            f"right after logout it is {at_once}, 1.5 s later {later}. The browser went {' -> '.join(pages)} and is at "
+            f"{page.url.split('?')[0]}; its session cookie is "
+            f"{'gone' if not kept else 'the same' if kept == value else 'a new one'}. "
+            f"Superset's log:\n{superset_log_since(started)}"):
+        return
+    report.expect("and the browser no longer holds that session id", kept != value)
+
+
+class HeldBack:
+    """A request body whose last part is only sent once `release` is set."""
+
+    def __init__(self, first: bytes, last: bytes, release: threading.Event):
+        self.parts, self.size, self.release = [first, last], len(first) + len(last), release
+
+    def __len__(self) -> int:
+        return self.size
+
+    def read(self, size: int = -1) -> bytes:
+        if not self.parts:
+            return b""
+        if len(self.parts) == 1:
+            self.release.wait(60)
+        return self.parts.pop(0)
+
+
+def check_logout_while_a_request_runs(report: Report, stack: Stack, session_id: str, username: str) -> None:
+    """A request that started before the logout and ends after it must not bring the session back.
+
+    The request is held open from this side: Superset has read the session and waits for the rest
+    of the request body while the user logs out. (Behind nginx the request only reaches Superset
+    once it is complete, so there the check passes without proving much.)
+    """
+    cookies = {"session": session_id}
+    report.equal("signed in again", who_is(stack, session_id), (200, username))
+    token = stack.api().get("/api/v1/security/csrf_token/", cookies=cookies).json().get("result", "")
+    release, answers = threading.Event(), []
+
+    def slow_request() -> None:
+        try:
+            response = stack.api().post(
+                "/api/v1/chart/data", cookies=cookies, data=HeldBack(b'{"datasource": ', b"{}}", release),
+                headers={"Content-Type": "application/json", "X-CSRFToken": token})
+            answers.append(response.status_code)
+        except Exception as exc:  # noqa: BLE001 - reported below
+            answers.append(f"{type(exc).__name__}: {str(exc)[:200]}")
+
+    started = time.time()
+    request = threading.Thread(target=slow_request, daemon=True)
+    request.start()
+    time.sleep(1.5)
+    early = list(answers)  # empty: the request is still open
+    logout = stack.api().get("/logout/", cookies=cookies).status_code
+    after_logout = who_is(stack, session_id)
+    release.set()
+    request.join(120)
+    time.sleep(0.5)
+    in_the_end = who_is(stack, session_id)
+    report.expect(
+        "a request that was still running cannot undo the logout",
+        not early and after_logout[0] == 401 and in_the_end[0] == 401,
+        f"the held request was answered {early or 'not'} before the logout and {answers} in the end; logout "
+        f"answered {logout}; the old cookie was {after_logout} after the logout and {in_the_end} once the request "
+        f"had ended. Superset's log:\n{superset_log_since(started)}")
 
 
 def check_own_login_and_dashboard(report: Report, stack: Stack) -> None:
@@ -263,6 +360,10 @@ def check_own_login_and_dashboard(report: Report, stack: Stack) -> None:
             web.judge(report, "dashboard", web.view_dashboard(page, stack.base, "traffic-fa"))
         with report.section("session and logout"):
             check_session(report, stack, context, page, stack.admin[0])
+        with report.section("logout while a request is still running"):
+            web.sign_in(page, stack.base, *stack.admin)
+            check_logout_while_a_request_runs(report, stack, web.session_cookie(context, stack.base).get("value", ""),
+                                              stack.admin[0])
         context.close()
 
 
@@ -331,8 +432,10 @@ def check_keycloak_api(report: Report, stack: Stack, found: dict) -> None:
     report.expect("and is an Admin", "Admin" in service.roles(), service.roles())
 
     token = keycloak_token(stack, grant_type="password", username="kc-viewer", password="kc-viewer")
-    forged = token[:-6] + ("AAAAAA" if not token.endswith("AAAAAA") else "BBBBBB")
-    report.equal("a token with a changed signature is nobody", stack.api().bearer(forged).me()[0], 401)
+    forged = stack.api().bearer(token[:-6] + ("AAAAAA" if not token.endswith("AAAAAA") else "BBBBBB")).get("/api/v1/me/")
+    report.expect("a token with a changed signature is refused, and the answer says why",
+                  forged.status_code == 401 and "Signature verification failed" in forged.text,
+                  f"{forged.status_code} {forged.text[:200]}")
 
     traffic = stack.api().bearer(keycloak_token(stack, grant_type="password", username="navidahmadian",
                                                 password="navidahmadian"))
@@ -362,7 +465,11 @@ def check_keycloak_browser(report: Report, stack: Stack) -> None:
             page.wait_for_timeout(2000)
             asked_again = page.url.startswith(stack.keycloak) and page.locator("#username").count() == 1
             report.expect("logout ended the Keycloak session too (it asks for the password again)", asked_again,
-                          page.url[:120])
+                          page.url.split("?")[0])
+        with report.section("logout while a request is still running"):
+            web.sign_in_with_keycloak(page, stack.base, "kc-admin", "kc-admin")
+            check_logout_while_a_request_runs(report, stack, web.session_cookie(context, stack.base).get("value", ""),
+                                              "kc-admin")
         context.close()
 
 
