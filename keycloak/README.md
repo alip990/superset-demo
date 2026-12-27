@@ -87,13 +87,30 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8088/api/v1/me/roles/
 What is checked on a Keycloak token: RSA/EC signature against the realm's public keys,
 `iss` equal to `KEYCLOAK_URL/realms/<realm>`, `aud` containing the `superset` client
 (the realm file adds it with an audience mapper), expiry and `typ` = `Bearer`. A bad
-token gets a 401. Superset's own tokens from `/api/v1/security/login` still work.
+token gets a 401.
+
+**Superset's own password login** (`/api/v1/security/login`, with a local account such as
+`admin`) stays open in the demo, so the examples and scripts keep working. In production it
+is refused with a 403 while Keycloak is on: a local password would be a way around Keycloak's
+second factor and its lock-out after wrong passwords. `SUPERSET_PASSWORD_LOGIN=1` or `0`
+overrides either default.
+
+## What is kept after login
+
+Sessions live in Redis and the browser's cookie holds only a random id. Of the tokens Keycloak
+returns, only the ID token is kept (in that session), because logout needs it; the access token
+is used once for the roles and then dropped. Logging out ends the Superset session and the
+Keycloak session.
 
 ## Behind a real domain
 
+[docs/PRODUCTION.md](../docs/PRODUCTION.md) is the full guide. For Keycloak in particular:
+
 * Set `KEYCLOAK_URL` and `SUPERSET_PUBLIC_URL` to the public https addresses and use
   your own realm settings: `start-dev`, `sslRequired: none` and the demo users are for
-  trying things out only.
+  trying things out only. Outside the demo an `http://` `KEYCLOAK_URL` is refused.
+* `KEYCLOAK_CLIENT_SECRET` and `SUPERSET_ADMIN_API_KEY` can be given as
+  `KEYCLOAK_CLIENT_SECRET_FILE` and `SUPERSET_ADMIN_API_KEY_FILE`, the path of a secret file.
 * `KEYCLOAK_INTERNAL_URL` is how the Superset container reaches Keycloak. Keycloak runs
   with `--hostname-backchannel-dynamic=true`, so tokens say `iss = KEYCLOAK_URL` while
   Superset fetches the keys from the internal address.
@@ -106,11 +123,15 @@ token gets a 401. Superset's own tokens from `/api/v1/security/login` still work
 ## Tests
 
 ```bash
-pip install pytest "pyjwt[crypto]" flask flask-wtf
+pip install -r tests/requirements.txt
 pytest tests
 ```
 
-The tests cover settings, role mapping, token checks (wrong key, wrong issuer, wrong
-audience, expired, `alg: none`, HS256), the request hook and the CSRF handling. The login
-page, role sync, logout, the API with both token types and the embed host app were also
-run by hand against Keycloak 26.0.7 and Superset 6.1.0.
+The unit tests cover settings, role mapping, token checks (wrong key, wrong issuer, wrong
+audience, expired, `alg: none`, HS256), the request hook, the CSRF handling, the password
+login switch and what is kept in the session.
+
+On every push GitHub Actions also starts this stack with Keycloak 26.0.7 and checks it from
+outside (`tests/e2e/check.py keycloak`): login through Keycloak in a browser, the roles it
+maps, the company row filter for a Keycloak user, user and service account tokens on the API,
+a forged token, the admin API key, and that logging out ends the Keycloak session.

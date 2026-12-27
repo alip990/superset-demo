@@ -75,7 +75,7 @@ chart has no time pill and is excluded from time filter scope.
 Explore keeps Superset's Gregorian picker. Calendar presets such as «این ماه» save
 fixed dates; rolling presets such as «۷ روز اخیر» follow today and may return no
 rows for this historical backup. To restore the stock dashboard picker, add
-`"datefilter_enabled": False` to `JALALI`, restart Superset, and fully reload.
+`"datefilter_enabled": False` to `JALALI`, rebuild (`docker compose up --build -d`), and fully reload.
 The macros and saved ranges still work.
 
 ## Upgrade the Jalali integration on existing volumes
@@ -88,7 +88,7 @@ The metadata reset deletes local Superset users and custom dashboards; bootstrap
 recreates the two demo dashboards, direct demo users, and their access rules.
 
 ```bash
-docker compose build superset-init superset superset-bootstrap embed-app
+docker compose build
 docker compose stop superset embed-app
 docker compose exec -T backup-db psql -U postgres < backups/02-bi.sql
 docker compose rm -sf db
