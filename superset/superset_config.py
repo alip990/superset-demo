@@ -17,6 +17,8 @@ if env.demo:
         "SUPERSET_DEMO=1: the built-in demo secrets and plain http are accepted. "
         "Never use this mode with real data or on a public address."
     )
+# A 404 or a refused login attempt is one log line, not a traceback.
+settings.shorten_client_error_logs()
 
 # --- secrets ----------------------------------------------------------------------------------
 SECRET_KEY = env.secret("SUPERSET_SECRET_KEY", "change-me-demo-secret-key-please-rotate")

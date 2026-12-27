@@ -2,9 +2,11 @@
 
 Needs the `redis` package (the session store is built at load time, without connecting).
 """
+import logging
 import sys
 import types
 
+import deploy_settings
 import pytest
 from flask import Blueprint, Flask
 
@@ -206,6 +208,17 @@ def test_demo_with_its_own_address(load):
     config = load({"SUPERSET_DEMO": "1", "SUPERSET_PUBLIC_URL": "http://192.0.2.10:8088",
                    "SUPERSET_EMBED_ORIGINS": "http://192.0.2.10:8090"})
     assert config["TALISMAN_CONFIG"]["content_security_policy"]["frame-ancestors"] == ["'self'", "http://192.0.2.10:8090"]
+
+
+def test_client_errors_are_logged_without_a_traceback(load):
+    logger = logging.getLogger("superset.views.error_handling")
+    before = list(logger.filters)
+    try:
+        logger.filters[:] = []
+        load({"SUPERSET_DEMO": "1"})
+        assert [type(item) for item in logger.filters] == [deploy_settings.ClientErrorsOnOneLine]
+    finally:
+        logger.filters[:] = before
 
 
 # --- what runs once the app exists ----------------------------------------------------------------

@@ -11,6 +11,7 @@ Two rules shape everything here:
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 from typing import Any, Iterable, Mapping
@@ -299,6 +300,33 @@ def limit_api_logins(app: Any, limiter: Any, rate: str) -> None:
     blueprint = app.blueprints.get("SecurityApi")  # Flask-AppBuilder's /api/v1/security/login and /refresh
     if blueprint is not None:
         limiter.limit(rate, methods=["POST"])(blueprint)
+
+
+# --- the log ----------------------------------------------------------------------------------
+
+class ClientErrorsOnOneLine(logging.Filter):
+    """Keep the log line of an HTTP error below 500 and drop its traceback.
+
+    Superset logs every HTTP error with a traceback: a 404 for a mistyped address, a 429 for a
+    refused login attempt. For those the traceback says nothing, and while somebody scans the
+    site or guesses passwords it is most of the log. Errors from 500 up keep theirs.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        error = record.exc_info[1] if isinstance(record.exc_info, tuple) else None
+        code = getattr(error, "code", None)
+        if isinstance(code, int) and code < 500:
+            record.msg, record.args = "%s", (error,)  # e.g. "429 Too Many Requests: 30 per 1 minute"
+            record.exc_info = record.exc_text = None
+        return True
+
+
+_client_errors_on_one_line = ClientErrorsOnOneLine()
+
+
+def shorten_client_error_logs() -> None:
+    """Install the filter above on the logger Superset reports HTTP errors with."""
+    logging.getLogger("superset.views.error_handling").addFilter(_client_errors_on_one_line)
 
 
 # --- browser security headers ---------------------------------------------------------------

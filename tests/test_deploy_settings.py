@@ -1,4 +1,7 @@
 """Unit tests for superset/deploy_settings.py, the rules every deployment setting goes through."""
+import logging
+import sys
+
 import deploy_settings as ds
 import pytest
 from flask import Blueprint, Flask
@@ -437,3 +440,62 @@ def test_api_login_limit_with_flask_limiter():
     client = app.test_client()
     assert [client.post("/api/v1/security/login").status_code for _ in range(5)] == [200, 200, 200, 429, 429]
     assert client.get("/api/v1/security/csrf_token/").status_code == 200
+
+
+# --- the log ------------------------------------------------------------------------------------
+
+class HttpError(Exception):
+    """Shaped like werkzeug's HTTPException: a status code and a one-line text."""
+
+    def __init__(self, code):
+        super().__init__(f"{code} happened")
+        self.code = code
+
+
+def logged(error) -> logging.LogRecord:
+    """What Superset's error handler logs: logger.warning("HTTPException", exc_info=True)."""
+    try:
+        raise error
+    except Exception:  # noqa: BLE001
+        return logging.LogRecord("superset.views.error_handling", logging.WARNING, __file__, 1,
+                                 "HTTPException", (), sys.exc_info())
+
+
+def as_written(record: logging.LogRecord) -> str:
+    assert ds.ClientErrorsOnOneLine().filter(record) is True  # nothing is dropped, only shortened
+    return logging.Formatter("%(levelname)s:%(message)s").format(record)
+
+
+@pytest.mark.parametrize("code", [401, 404, 429])
+def test_a_client_error_is_one_log_line(code):
+    assert as_written(logged(HttpError(code))) == f"WARNING:{code} happened"
+
+
+@pytest.mark.parametrize("error", [HttpError(500), HttpError(502), ValueError("not an HTTP error")])
+def test_server_errors_keep_their_traceback(error):
+    written = as_written(logged(error))
+    assert written.startswith("WARNING:HTTPException\nTraceback (most recent call last)")
+    assert type(error).__name__ in written
+
+
+def test_log_lines_without_an_error_are_untouched():
+    record = logging.LogRecord("superset.views.error_handling", logging.INFO, __file__, 1, "hello %s", ("you",), None)
+    assert as_written(record) == "INFO:hello you"
+
+
+def test_werkzeug_errors_in_the_log():
+    from werkzeug.exceptions import InternalServerError, TooManyRequests
+
+    assert as_written(logged(TooManyRequests("30 per 1 minute"))) == "WARNING:429 Too Many Requests: 30 per 1 minute"
+    assert "Traceback" in as_written(logged(InternalServerError()))
+
+
+def test_the_log_filter_is_installed_once():
+    logger = logging.getLogger("superset.views.error_handling")
+    before = list(logger.filters)
+    try:
+        ds.shorten_client_error_logs()
+        ds.shorten_client_error_logs()
+        assert sum(isinstance(item, ds.ClientErrorsOnOneLine) for item in logger.filters) == 1
+    finally:
+        logger.filters[:] = before
