@@ -51,6 +51,7 @@ def production() -> None:
         "SUPERSET_ADMIN_API_KEY_USER": "svc-superset-api",
         "BI_DATABASE_URI": f"postgresql+psycopg2://bi_reader:{bi_password}@bi-db:5432/CrimeManagementDb",
         "BACKUP_DIR": "./tests/e2e/.work/backups",
+        "LOG_KEEP_DAYS": "30",
         # Only for tests/e2e/docker-compose.ci.yml: the stand-in BI database.
         "CI_BI_ADMIN_PASSWORD": secret(),
         "CI_BI_READER_PASSWORD": bi_password,

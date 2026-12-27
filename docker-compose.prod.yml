@@ -136,6 +136,7 @@ services:
 
   # A dump of the metadata database every BACKUP_INTERVAL_HOURS, kept for BACKUP_KEEP_DAYS.
   # Point BACKUP_DIR at a disk that is not the database's own (docs/PRODUCTION.md, Backups).
+  # With LOG_KEEP_DAYS it also deletes older rows of Superset's action log.
   db-backup:
     image: postgres:16
     entrypoint: ["/bin/bash", "/usr/local/bin/backup.sh"]
@@ -147,6 +148,7 @@ services:
       PGPASSWORD: ${DATABASE_PASSWORD:?set DATABASE_PASSWORD in .env}
       BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
       BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+      LOG_KEEP_DAYS: ${LOG_KEEP_DAYS:-0}
     volumes:
       - ./deploy/backup.sh:/usr/local/bin/backup.sh:ro
       - ${BACKUP_DIR:-dbbackups}:/backups

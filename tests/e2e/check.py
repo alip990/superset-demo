@@ -423,8 +423,18 @@ def check_hardening(report: Report, stack: Stack) -> None:
 
 
 def check_backup(report: Report) -> None:
+    def sql(statement: str):
+        return compose("run", "--rm", "--entrypoint", "psql", "db-backup", "-AtXq", "-v", "ON_ERROR_STOP=1", "-c", statement)
+
+    # One old row in the action log, so that trimming it (LOG_KEEP_DAYS=30 in this run) has work to do.
+    sql("INSERT INTO logs (action, dttm) VALUES ('ci-old-row', now() - interval '400 days')")
     made = compose("run", "--rm", "db-backup", "once")
     report.expect("backup job writes a dump", made.returncode == 0 and "backup: wrote" in made.stdout, output_of(made)[-400:])
+    left = sql("SELECT count(*) FILTER (WHERE action = 'ci-old-row') || ' old, ' || count(*) || ' in all' FROM logs")
+    match = re.search(r"^0 old, (\d+) in all$", left.stdout, re.MULTILINE)
+    report.expect("and trims the action log: the old row is gone, the recent ones stay",
+                  "removed 1 action log rows older than 30 days" in made.stdout and match and int(match.group(1)) > 0,
+                  f"{output_of(made)[-300:]} | left: {output_of(left)[-200:]}")
     restore = ('set -e; file=$(ls -t /backups/superset-*.dump | head -1); createdb ci_restore; '
                'pg_restore --no-owner -d ci_restore "$file"; '
                'psql -d ci_restore -Atc "select \'dashboards=\' || count(*) from dashboards"; dropdb ci_restore')

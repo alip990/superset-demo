@@ -9,6 +9,10 @@
 # successful backup, dumps older than BACKUP_KEEP_DAYS (default 14) are deleted.
 # The connection comes from the usual PGHOST, PGDATABASE, PGUSER and PGPASSWORD variables.
 #
+# With LOG_KEEP_DAYS set (for example 90), rows of Superset's action log older than that are
+# deleted after each successful backup. Superset adds a row for every page view and never
+# removes one. Without the variable nothing is deleted.
+#
 # Restore (stop Superset first):
 #   pg_restore --clean --if-exists --no-owner -d "$PGDATABASE" /backups/superset-<time>.dump
 set -euo pipefail
@@ -16,6 +20,21 @@ set -euo pipefail
 dir=/backups
 keep_days=${BACKUP_KEEP_DAYS:-14}
 interval_hours=${BACKUP_INTERVAL_HOURS:-24}
+log_keep_days=${LOG_KEEP_DAYS:-0}
+
+trim_action_log() {
+  local removed
+  if ! [[ "$log_keep_days" =~ ^[0-9]+$ ]]; then
+    echo "backup: LOG_KEEP_DAYS must be a number of days, the action log was left alone" >&2
+    return 0
+  fi
+  [ "$log_keep_days" -gt 0 ] || return 0
+  removed=$(psql -AtXq -v ON_ERROR_STOP=1 -c "WITH gone AS (DELETE FROM logs WHERE dttm < now() - interval '$log_keep_days days' RETURNING 1) SELECT count(*) FROM gone") || {
+    echo "backup: could not trim the action log (before the first start the table is not there yet)" >&2
+    return 0
+  }
+  echo "backup: removed $removed action log rows older than $log_keep_days days"
+}
 
 backup_once() {
   local file
@@ -28,6 +47,7 @@ backup_once() {
   mv "$file.part" "$file" || return 1
   echo "backup: wrote $file ($(du -h "$file" | cut -f1))"
   find "$dir" -maxdepth 1 -name 'superset-*.dump' -mtime "+$keep_days" -print -delete | sed 's/^/backup: removed /'
+  trim_action_log
 }
 
 case "${1:-loop}" in

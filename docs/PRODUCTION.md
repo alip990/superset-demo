@@ -118,7 +118,7 @@ One of these must be there, or `superset-init` stops: an admin password, Keycloa
 Also: `DATABASE_HOST`, `DATABASE_PORT`, `DATABASE_NAME`, `DATABASE_USER`, `DATABASE_SSLMODE` (or
 one `SUPERSET_DATABASE_URI`) and `REDIS_URL` for servers of your own; `SUPERSET_BIND`,
 `SUPERSET_HOST_PORT` and `SUPERSET_IMAGE` for where the proxy finds Superset and for a prebuilt
-image; `BACKUP_DIR`, `BACKUP_INTERVAL_HOURS`, `BACKUP_KEEP_DAYS`; `BI_DATABASE_URI` for the
+image; `BACKUP_DIR`, `BACKUP_INTERVAL_HOURS`, `BACKUP_KEEP_DAYS`, `LOG_KEEP_DAYS`; `BI_DATABASE_URI` for the
 bootstrap job. `.env.prod.example` shows them all.
 
 ## The reverse proxy
@@ -205,6 +205,10 @@ docker compose -f docker-compose.prod.yml up -d
 A restore needs the `SUPERSET_SECRET_KEY` the backup was made with. Redis is not backed up:
 it holds caches and sessions only.
 
+**The action log.** Superset adds a row to its `logs` table for every page view and never
+removes one, so the table only grows. With `LOG_KEEP_DAYS=90` the same job deletes rows older
+than 90 days after each successful backup. Without the variable nothing is deleted.
+
 ## Upgrades
 
 ```bash
@@ -254,7 +258,6 @@ service is updated, and the secrets given as Docker secrets through the `NAME_FI
 |---|---|
 | Error tracking (Sentry) and metrics (statsd or Prometheus) | Superset supports both through `superset_config.py`; nothing here sends data anywhere yet. |
 | Celery workers | Needed for scheduled reports, alerts, thumbnails and SQL Lab's asynchronous queries. The dashboards here do not need them. |
-| Cleaning Superset's `logs` table | Every page view adds a row. Delete old rows on a schedule once it grows. |
 | Image pinned by digest, plugin from a release | The image builds `superset-jalali` from a pinned git commit and starts from the tag `apache/superset:6.1.0`. A digest and a released wheel make builds repeatable offline. |
 | An API key with fewer rights | The admin API key is all or nothing. A user whose role only allows `can_grant_guest_token` would be enough for an application that only embeds. |
 | Your own map tiles | The public OpenStreetMap server asks not to be used heavily. |
