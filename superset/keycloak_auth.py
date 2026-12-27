@@ -30,13 +30,19 @@ Superset's own tokens from /api/v1/security/login are signed with HS256, so neit
 checks above touches them. In production that password login is switched off while Keycloak
 is on (see SUPERSET_PASSWORD_LOGIN): otherwise a local account would be a way around
 Keycloak's own protections, such as a second factor or its lock-out after wrong passwords.
+
+A bearer value that fails is answered here, before Superset sees it: 401 for a Keycloak token
+that is not accepted and for a value that is no token at all (a mistyped API key), 403 when the
+account is switched off in Superset, 503 while Keycloak's keys cannot be fetched.
 """
 from __future__ import annotations
 
 import hmac
 import logging
+import threading
+import time
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from deploy_settings import Env
 
@@ -48,6 +54,9 @@ ID_TOKEN_SESSION_KEY = "keycloak_id_token"
 MAX_ID_TOKEN_IN_COOKIE = 2000
 # Asymmetric algorithms only. A token that claims HS256 or "none" is never a Keycloak token.
 KEYCLOAK_ALGORITHMS = ["RS256", "RS384", "RS512", "PS256", "ES256"]
+# Keycloak's signing keys: how long a fetched set is trusted, and the shortest time between two fetches.
+SIGNING_KEYS_LIFETIME = 300
+SIGNING_KEYS_PAUSE = 30
 
 # Keycloak role (or group) -> Superset roles. Override with KEYCLOAK_ROLE_MAPPING="a=Admin,b=Alpha|Gamma".
 DEFAULT_ROLE_MAPPING = {
@@ -186,22 +195,61 @@ class TokenError(Exception):
     """The bearer token is not an acceptable Keycloak access token."""
 
 
+class KeycloakUnreachable(TokenError):
+    """Nobody can tell whether the token is good: Keycloak's signing keys cannot be fetched."""
+
+
+def signing_keys(url: str, pause: float = SIGNING_KEYS_PAUSE, clock: Callable[[], float] = time.monotonic) -> Any:
+    """Keycloak's public keys: fetched from `url`, trusted for five minutes, then fetched again.
+
+    PyJWT also fetches them whenever a token names a key that is not in the set it has; that is
+    how a newly rotated key is found. Left like that, anybody could make Superset call Keycloak
+    once per request by sending tokens with made-up key ids, and each of those requests would
+    wait for a Keycloak that is down. So two fetches are at least `pause` seconds apart, and a
+    failed fetch is remembered for as long.
+
+    A key that Keycloak no longer lists stops being accepted when the set is fetched again.
+    """
+    import jwt
+
+    lock = threading.Lock()
+    last: dict[str, Any] = {}
+
+    class SigningKeys(jwt.PyJWKClient):
+        def fetch_data(self) -> Any:
+            with lock:
+                if not last or clock() - last["at"] >= pause:
+                    try:
+                        last["keys"], last["failure"] = super().fetch_data(), None
+                    except Exception as exc:  # noqa: BLE001 - whatever it was, there are no keys
+                        last["keys"], last["failure"] = None, str(exc) or type(exc).__name__
+                    last["at"] = clock()
+                if last["failure"] is not None:
+                    raise jwt.PyJWKClientConnectionError(last["failure"])
+                return last["keys"]
+
+    return SigningKeys(url, lifespan=SIGNING_KEYS_LIFETIME, timeout=5)
+
+
 class KeycloakTokenVerifier:
     """Checks a Keycloak access token: signature (JWKS), issuer, audience, expiry and type."""
 
     def __init__(self, settings: Settings, jwks_client: Any = None):
         self.settings = settings
-        if jwks_client is None:
-            import jwt
-
-            jwks_client = jwt.PyJWKClient(settings.jwks_url, cache_keys=True, lifespan=300, timeout=5)
-        self._jwks = jwks_client
+        self._jwks = jwks_client if jwks_client is not None else signing_keys(settings.jwks_url)
 
     def verify(self, token: str) -> dict[str, Any]:
         import jwt
 
         try:
             key = self._jwks.get_signing_key_from_jwt(token).key
+        except jwt.PyJWKClientConnectionError as exc:
+            raise KeycloakUnreachable(f"cannot check the token: {exc}") from exc
+        except jwt.PyJWTError as exc:  # not a token, or signed with a key Keycloak does not list
+            raise TokenError(str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001 - whatever else keeps the keys away
+            raise KeycloakUnreachable(f"cannot check the token: {exc}") from exc
+        try:
             claims = jwt.decode(
                 token,
                 key,
@@ -213,8 +261,6 @@ class KeycloakTokenVerifier:
             )
         except jwt.PyJWTError as exc:
             raise TokenError(str(exc)) from exc
-        except Exception as exc:  # JWKS endpoint unreachable and similar
-            raise TokenError(f"cannot check the token: {exc}") from exc
         if claims.get("typ", "Bearer") != "Bearer":
             raise TokenError(f"token type {claims.get('typ')!r} is not an access token")
         if not (claims.get("preferred_username") or claims.get("email")):
@@ -259,8 +305,8 @@ def bearer_token(header: str) -> str:
 
 
 def install_bearer_auth(app: Any, settings: Settings, verifier: KeycloakTokenVerifier | None = None) -> None:
-    """Accept the admin API key and Keycloak access tokens on any request."""
-    from flask import g, request
+    """Accept the admin API key and Keycloak access tokens on any request, and refuse what is neither."""
+    from flask import g, jsonify, request
 
     if settings.keycloak_enabled and verifier is None:
         verifier = KeycloakTokenVerifier(settings)
@@ -291,6 +337,15 @@ def install_bearer_auth(app: Any, settings: Settings, verifier: KeycloakTokenVer
                 manager.update_user(user)
         return user
 
+    def refuse(status: int, message: str):  # noqa: ANN202
+        response = jsonify(message=message)
+        response.status_code = status
+        if status == 401:
+            response.headers["WWW-Authenticate"] = 'Bearer error="invalid_token"'
+        elif status == 503:
+            response.headers["Retry-After"] = str(SIGNING_KEYS_PAUSE)
+        return response
+
     def authenticate_bearer():  # noqa: ANN202
         token = bearer_token(request.headers.get("Authorization", ""))
         if not token:
@@ -299,20 +354,32 @@ def install_bearer_auth(app: Any, settings: Settings, verifier: KeycloakTokenVer
             user = sm().find_user(username=settings.admin_api_key_user)
             if user is None or not user.is_active:
                 app.logger.error("admin API key used but user %r is missing or inactive", settings.admin_api_key_user)
-                return None
+                return refuse(403, "The API key is right, but its Superset user is missing or switched off.")
             as_user(user)
             app.logger.info("admin API key: %s %s as %s", request.method, request.path, user.username)
             return None
         if verifier is not None and looks_like_keycloak_jwt(token):
+            # Superset signs its own tokens with a shared secret (HS256), so this one can only be
+            # Keycloak's. Handing a refused one on would get Superset's "422, not one of mine".
             try:
                 claims = verifier.verify(token)
+            except KeycloakUnreachable as exc:
+                app.logger.error("Keycloak token for %s %s cannot be checked: %s", request.method, request.path, exc)
+                return refuse(503, "The access token cannot be checked right now: Keycloak does not answer.")
             except TokenError as exc:
                 app.logger.warning("Keycloak token rejected for %s %s: %s", request.method, request.path, exc)
-                return None  # no user is set, so Superset answers 401
+                return refuse(401, f"The access token was not accepted: {exc}")
             user = resolve_keycloak_user(claims)
-            if user is not None:
-                as_user(user)
-        return None
+            if user is None:
+                return refuse(403, "This account is not allowed into Superset.")
+            as_user(user)
+            return None
+        if token.count(".") != 2:
+            # Superset's own tokens have three parts, so this is no token: a mistyped or retired API key.
+            app.logger.warning("bearer value refused for %s %s: not the API key and not a token",
+                               request.method, request.path)
+            return refuse(401, "Unknown API key or access token.")
+        return None  # one of Superset's own tokens: Superset judges it
 
     # First in line, so it runs before the CSRF check and before Flask-AppBuilder reads current_user.
     app.before_request_funcs.setdefault(None, []).insert(0, authenticate_bearer)

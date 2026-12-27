@@ -1,4 +1,5 @@
 """Unit tests for superset/keycloak_auth.py. They need PyJWT[crypto] and Flask, not Superset."""
+import json
 import sys
 import time
 import types
@@ -37,7 +38,7 @@ def make_settings(**overrides):
     return ka.settings_from_env(env)
 
 
-def make_token(key, **claims):
+def make_token(key, kid="k1", **claims):
     now = int(time.time())
     payload = {"iss": ISSUER, "aud": "superset", "azp": "superset", "typ": "Bearer", "iat": now, "exp": now + 300,
                "preferred_username": "sara", "email": "sara@example.com",
@@ -46,7 +47,7 @@ def make_token(key, **claims):
     for k, v in claims.items():
         if v is None:
             payload.pop(k, None)
-    return jwt.encode(payload, key, algorithm="RS256", headers={"kid": "k1"})
+    return jwt.encode(payload, key, algorithm="RS256", headers={"kid": kid})
 
 
 # --- settings ------------------------------------------------------------------------------
@@ -169,13 +170,92 @@ def test_alg_none_rejected(rsa_key):
         verifier(rsa_key).verify(token)
 
 
-def test_jwks_failure_is_a_token_error():
-    class Broken:
-        def get_signing_key_from_jwt(self, token):
-            raise OSError("connection refused")
+class BrokenJwks:
+    def get_signing_key_from_jwt(self, token):
+        raise OSError("connection refused")
 
-    with pytest.raises(ka.TokenError, match="cannot check"):
-        ka.KeycloakTokenVerifier(make_settings(), Broken()).verify("a.b.c")
+
+def test_jwks_failure_is_a_token_error():
+    with pytest.raises(ka.KeycloakUnreachable, match="cannot check"):
+        ka.KeycloakTokenVerifier(make_settings(), BrokenJwks()).verify("a.b.c")
+    assert issubclass(ka.KeycloakUnreachable, ka.TokenError)
+
+
+# --- Keycloak's signing keys ------------------------------------------------------------------
+
+def published(*keys):
+    """The key set as Keycloak publishes it: (key id, private key) pairs."""
+    return {"keys": [{**json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key())), "kid": kid, "use": "sig"}
+                     for kid, key in keys]}
+
+
+class FakeKeycloak:
+    """Stands in for the HTTP request PyJWT makes for the key set, and for the clock."""
+
+    def __init__(self, monkeypatch, keys=None):
+        self.keys, self.fetched, self.now = keys, 0, 1000.0
+        keycloak = self
+
+        def fetch_data(client):
+            keycloak.fetched += 1
+            client.jwk_set_cache.put(keycloak.keys)  # PyJWT keeps what it fetched, or forgets it after a failure
+            if keycloak.keys is None:
+                raise jwt.PyJWKClientConnectionError('Fail to fetch data from the url, err: "refused"')
+            return keycloak.keys
+
+        monkeypatch.setattr(jwt.PyJWKClient, "fetch_data", fetch_data)
+
+    def verifier(self):
+        keys = ka.signing_keys("https://kc.test/certs", pause=30, clock=lambda: self.now)
+        return ka.KeycloakTokenVerifier(make_settings(), keys)
+
+
+def test_signing_keys_are_fetched_once(monkeypatch, rsa_key):
+    keycloak = FakeKeycloak(monkeypatch, published(("k1", rsa_key)))
+    verifier = keycloak.verifier()
+    for _ in range(3):
+        assert verifier.verify(make_token(rsa_key))["preferred_username"] == "sara"
+    assert keycloak.fetched == 1
+
+
+def test_made_up_key_ids_do_not_make_superset_call_keycloak_each_time(monkeypatch, rsa_key, other_key):
+    keycloak = FakeKeycloak(monkeypatch, published(("k1", rsa_key)))
+    verifier = keycloak.verifier()
+    verifier.verify(make_token(rsa_key))
+    for _ in range(5):
+        with pytest.raises(ka.TokenError, match="Unable to find a signing key"):
+            verifier.verify(make_token(other_key, kid="made-up"))
+    assert keycloak.fetched == 1  # the set fetched a moment ago is still the answer
+
+    keycloak.now += 31
+    with pytest.raises(ka.TokenError):
+        verifier.verify(make_token(other_key, kid="made-up"))
+    assert keycloak.fetched == 2
+
+
+def test_a_new_key_is_found_after_keycloak_rotates(monkeypatch, rsa_key, other_key):
+    keycloak = FakeKeycloak(monkeypatch, published(("k1", rsa_key)))
+    verifier = keycloak.verifier()
+    verifier.verify(make_token(rsa_key))
+
+    keycloak.keys = published(("k1", rsa_key), ("k2", other_key))
+    keycloak.now += 31
+    assert verifier.verify(make_token(other_key, kid="k2"))["preferred_username"] == "sara"
+    assert keycloak.fetched == 2
+
+
+def test_a_keycloak_that_is_down_is_asked_once_per_pause(monkeypatch, rsa_key):
+    keycloak = FakeKeycloak(monkeypatch, keys=None)
+    verifier = keycloak.verifier()
+    for _ in range(4):
+        with pytest.raises(ka.KeycloakUnreachable):
+            verifier.verify(make_token(rsa_key))
+    assert keycloak.fetched == 1
+
+    keycloak.keys = published(("k1", rsa_key))  # it is back
+    keycloak.now += 31
+    assert verifier.verify(make_token(rsa_key))["preferred_username"] == "sara"
+    assert keycloak.fetched == 2
 
 
 def test_admin_key_compare():
@@ -230,8 +310,8 @@ class FakeSecurityManager:
         self.updated.append(user.username)
 
 
-@pytest.fixture()
-def client(monkeypatch, rsa_key):
+def who_client(monkeypatch, settings, jwks=None):
+    """A Flask app with the bearer check and one page that says who the request is."""
     sm = FakeSecurityManager()
     monkeypatch.setitem(sys.modules, "superset.extensions", types.SimpleNamespace(appbuilder=types.SimpleNamespace(sm=sm)))
     app = Flask(__name__)
@@ -242,15 +322,28 @@ def client(monkeypatch, rsa_key):
         return jsonify(user=user.username if user else None, roles=[r for r in user.roles] if user else [],
                        login_user=getattr(g, "_login_user", None) is user)
 
-    ka.install_bearer_auth(app, make_settings(), ka.KeycloakTokenVerifier(make_settings(), FakeJwks(rsa_key)))
+    ka.install_bearer_auth(app, settings, ka.KeycloakTokenVerifier(settings, jwks) if jwks else None)
     test_client = app.test_client()
     test_client.sm = sm
     return test_client
 
 
+@pytest.fixture()
+def client(monkeypatch, rsa_key):
+    return who_client(monkeypatch, make_settings(), FakeJwks(rsa_key))
+
+
+def ask(client, token=None):
+    return client.get("/who", headers={"Authorization": f"Bearer {token}"} if token else {})
+
+
 def who(client, token=None):
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    return client.get("/who", headers=headers).get_json()
+    return ask(client, token).get_json()
+
+
+def refused(response, status):
+    """The answer is a refusal with a message, and the page behind it never ran."""
+    return response.status_code == status and set(response.get_json()) == {"message"}
 
 
 def test_no_header_means_no_user(client):
@@ -261,13 +354,16 @@ def test_admin_key_logs_in_the_admin(client):
     assert who(client, KEY) == {"user": "admin", "roles": ["Admin"], "login_user": True}
 
 
-def test_wrong_key_is_nobody(client):
-    assert who(client, KEY[:-1] + "z")["user"] is None
+def test_wrong_key_is_refused(client):
+    response = ask(client, KEY[:-1] + "z")
+    assert refused(response, 401) and response.get_json()["message"] == "Unknown API key or access token."
+    assert response.headers["WWW-Authenticate"] == 'Bearer error="invalid_token"'
+    assert refused(ask(client, "a.b"), 401)
 
 
 def test_admin_key_for_a_missing_or_inactive_user(client):
     del client.sm.users["admin"]
-    assert who(client, KEY)["user"] is None
+    assert refused(ask(client, KEY), 403)
 
 
 def test_keycloak_token_registers_and_maps_roles(client, rsa_key):
@@ -285,17 +381,34 @@ def test_keycloak_roles_are_synced_on_each_call(client, rsa_key):
 
 
 def test_inactive_user_is_refused(client, rsa_key):
-    assert who(client, make_token(rsa_key, preferred_username="off"))["user"] is None
+    assert refused(ask(client, make_token(rsa_key, preferred_username="off")), 403)
 
 
-def test_bad_keycloak_token_is_nobody(client, rsa_key, other_key):
-    assert who(client, make_token(other_key))["user"] is None
-    assert who(client, make_token(rsa_key, aud="account"))["user"] is None
+def test_bad_keycloak_token_is_refused_with_the_reason(client, rsa_key, other_key):
+    forged = ask(client, make_token(other_key))
+    assert refused(forged, 401) and "Signature verification failed" in forged.get_json()["message"]
+    assert forged.headers["WWW-Authenticate"] == 'Bearer error="invalid_token"'
+    expired = ask(client, make_token(rsa_key, exp=int(time.time()) - 3600))
+    assert refused(expired, 401) and "expired" in expired.get_json()["message"]
+    assert refused(ask(client, make_token(rsa_key, aud="account")), 401)
+
+
+def test_keycloak_that_does_not_answer_is_not_the_callers_fault(monkeypatch, rsa_key):
+    response = ask(who_client(monkeypatch, make_settings(), BrokenJwks()), make_token(rsa_key))
+    assert refused(response, 503) and response.headers["Retry-After"] == "30"
+    assert "refused" not in response.get_data(as_text=True)  # what went wrong inside stays in the log
 
 
 def test_superset_own_token_passes_through_untouched(client):
     token = jwt.encode({"sub": "1", "exp": int(time.time()) + 60}, "x" * 40, algorithm="HS256")
     assert who(client, token)["user"] is None  # left for Flask-JWT-Extended to judge
+
+
+def test_without_keycloak_only_the_api_key_is_judged_here(monkeypatch, rsa_key):
+    client = who_client(monkeypatch, ka.settings_from_env({"SUPERSET_ADMIN_API_KEY": KEY}))
+    assert who(client, KEY)["user"] == "admin"
+    assert who(client, make_token(rsa_key))["user"] is None  # any three-part token is Superset's to judge
+    assert refused(ask(client, KEY + "x"), 401)
 
 
 def test_admin_key_never_logged(client, caplog):
@@ -334,8 +447,13 @@ def test_post_with_keycloak_token_needs_no_csrf_token(csrf_client, rsa_key):
     assert response.status_code == 200
 
 
-def test_post_with_bad_bearer_still_needs_csrf(csrf_client):
-    assert csrf_client.post("/change", headers={"Authorization": f"Bearer {KEY}x"}).status_code == 400
+def test_post_with_a_wrong_key_is_refused(csrf_client):
+    assert csrf_client.post("/change", headers={"Authorization": f"Bearer {KEY}x"}).status_code == 401
+
+
+def test_post_with_a_token_of_supersets_own_still_needs_csrf(csrf_client):
+    token = jwt.encode({"sub": "1", "exp": int(time.time()) + 60}, "x" * 40, algorithm="HS256")
+    assert csrf_client.post("/change", headers={"Authorization": f"Bearer {token}"}).status_code == 400
 
 
 def test_post_without_credentials_still_needs_csrf(csrf_client):

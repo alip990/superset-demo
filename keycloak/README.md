@@ -87,8 +87,14 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8088/api/v1/me/roles/
 
 What is checked on a Keycloak token: RSA/EC signature against the realm's public keys,
 `iss` equal to `KEYCLOAK_URL/realms/<realm>`, `aud` containing the `superset` client
-(the realm file adds it with an audience mapper), expiry and `typ` = `Bearer`. A bad
-token gets a 401.
+(the realm file adds it with an audience mapper), expiry and `typ` = `Bearer`. A token that
+fails gets a 401 that says why (`Signature has expired`, for instance). So does a value that
+is no token at all, such as a mistyped API key. While Keycloak cannot be reached for its keys
+the answer is 503.
+
+The keys are fetched from Keycloak once and kept for five minutes, so a key removed there
+stops working within that time. A token that names an unknown key makes Superset fetch them
+again, but not more often than every 30 seconds.
 
 **Superset's own password login** (`/api/v1/security/login`, with a local account such as
 `admin`) stays open in the demo, so the examples and scripts keep working. In production it
@@ -100,8 +106,8 @@ overrides either default.
 
 Sessions live in Redis and the browser's cookie holds only a random id. Of the tokens Keycloak
 returns, only the ID token is kept (in that session), because logout needs it; the access token
-is used once for the roles and then dropped. Logging out ends the Superset session and the
-Keycloak session.
+is used once for the roles and then dropped. Logging out deletes the Superset session and ends
+the Keycloak session.
 
 ## Behind a real domain
 
@@ -129,8 +135,8 @@ pytest tests
 ```
 
 The unit tests cover settings, role mapping, token checks (wrong key, wrong issuer, wrong
-audience, expired, `alg: none`, HS256), the request hook, the CSRF handling, the password
-login switch and what is kept in the session.
+audience, expired, `alg: none`, HS256), fetching Keycloak's keys, the request hook and its
+answers, the CSRF handling, the password login switch and what is kept in the session.
 
 On every push GitHub Actions also starts this stack with Keycloak 26.0.7 and checks it from
 outside (`tests/e2e/check.py keycloak`): login through Keycloak in a browser, the roles it
